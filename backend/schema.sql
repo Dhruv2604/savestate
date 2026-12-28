@@ -1,8 +1,9 @@
 -- Savestate Production Schema (PostgreSQL 15+ / Supabase / Neon)
--- Mirrors the exact local SQLite schema used in development.
+-- Multi-tenant isolated schema + real durable replay/retry job queue using SKIP LOCKED.
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id              TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'default',
     name            TEXT NOT NULL,
     key_prefix      TEXT NOT NULL,
     key_hash        TEXT NOT NULL UNIQUE,
@@ -11,10 +12,13 @@ CREATE TABLE IF NOT EXISTS api_keys (
     revoked         BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys (tenant_id);
+
 CREATE TABLE IF NOT EXISTS workflows (
     id                  TEXT PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
     name                TEXT NOT NULL,
-    status              TEXT NOT NULL CHECK (status IN ('running', 'retrying', 'failed', 'completed')),
+    status              TEXT NOT NULL CHECK (status IN ('queued', 'running', 'retrying', 'failed', 'completed')),
     trigger_source      TEXT NOT NULL DEFAULT 'python_sdk',
     started_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at         TIMESTAMPTZ,
@@ -28,8 +32,8 @@ CREATE TABLE IF NOT EXISTS workflows (
     metadata_json       JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 
-CREATE INDEX IF NOT EXISTS idx_workflows_status_started
-    ON workflows (status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflows_tenant_status_started
+    ON workflows (tenant_id, status, started_at DESC);
 
 CREATE TABLE IF NOT EXISTS steps (
     id                  BIGSERIAL PRIMARY KEY,
@@ -59,19 +63,31 @@ CREATE TABLE IF NOT EXISTS steps (
     UNIQUE (workflow_id, idempotency_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_steps_retry_queue
-    ON steps (status, next_retry_at)
-    WHERE status = 'retrying';
+-- Real durable replay & retry queue (no Redis required)
+CREATE TABLE IF NOT EXISTS replay_jobs (
+    id              TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'default',
+    workflow_id     TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    workflow_name   TEXT NOT NULL,
+    from_step       TEXT,
+    reason          TEXT NOT NULL DEFAULT 'replay',
+    status          TEXT NOT NULL CHECK (status IN ('queued', 'claimed', 'completed', 'failed')),
+    payload_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    run_after       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    worker_id       TEXT,
+    claimed_at      TIMESTAMPTZ,
+    finished_at     TIMESTAMPTZ,
+    error_message   TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
--- Day-1 Redis-free retry queue worker claim query:
--- SELECT * FROM steps
--- WHERE status = 'retrying' AND next_retry_at <= NOW()
--- ORDER BY next_retry_at ASC
--- LIMIT 10
--- FOR UPDATE SKIP LOCKED;
+CREATE INDEX IF NOT EXISTS idx_replay_jobs_claimable
+    ON replay_jobs (status, run_after)
+    WHERE status = 'queued';
 
 CREATE TABLE IF NOT EXISTS webhooks (
     id          TEXT PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
     name        TEXT NOT NULL,
     provider    TEXT NOT NULL CHECK (provider IN ('slack', 'discord', 'generic')),
     url         TEXT NOT NULL,
@@ -82,6 +98,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
 
 CREATE TABLE IF NOT EXISTS alert_logs (
     id               TEXT PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
     webhook_id       TEXT REFERENCES webhooks(id) ON DELETE SET NULL,
     workflow_id      TEXT,
     step_name        TEXT,
@@ -92,3 +109,17 @@ CREATE TABLE IF NOT EXISTS alert_logs (
     response_excerpt TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Atomic worker claim query used by backend/app/db.py when DATABASE_URL is PostgreSQL:
+-- WITH next_job AS (
+--     SELECT id FROM replay_jobs
+--     WHERE status = 'queued' AND run_after <= NOW() AND tenant_id = %s
+--     ORDER BY run_after ASC, created_at ASC
+--     LIMIT 1
+--     FOR UPDATE SKIP LOCKED
+-- )
+-- UPDATE replay_jobs
+-- SET status = 'claimed', worker_id = %s, claimed_at = NOW()
+-- FROM next_job
+-- WHERE replay_jobs.id = next_job.id
+-- RETURNING replay_jobs.*;

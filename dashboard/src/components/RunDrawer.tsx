@@ -167,8 +167,12 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
                 className="h-8 px-3 rounded-[5px] inline-flex items-center gap-1.5 text-[12px] font-medium btn-replay whitespace-nowrap"
               >
                 <RotateCcw className={`w-3.5 h-3.5 ${replaying ? "animate-spin" : ""}`} />
-                {replaying
+              {replaying
                   ? "Replaying..."
+                  : run.trigger_source === "live_simulator"
+                  ? run.status === "failed"
+                    ? `Simulate Replay (Step ${actionableStep.step_index + 1})`
+                    : "Simulate Replay"
                   : run.status === "failed"
                   ? `Replay from Step ${actionableStep.step_index + 1}`
                   : "Replay Run"}
@@ -195,7 +199,9 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               <span className="text-fg-muted tabular-nums">{formatTokens(run.saved_tokens)} tokens</span>
               {")"}
             </span>
-            <span className="text-[11px] font-mono text-fg-secondary/80">0 duplicate side effects</span>
+            <span className="text-[11px] font-mono text-fg-secondary/80">
+              at-least-once · forward idempotency_key
+            </span>
           </div>
         )}
 
@@ -354,24 +360,32 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               )}
 
               {inspectorTab === "meta" && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <MetaItem
-                    label="Idempotency Key"
-                    value={selectedStep.idempotency_key}
-                    copyable
-                    icon={<Database className="w-3 h-3" />}
-                  />
-                  <MetaItem label="Cache Hits (Saved)" value={`${selectedStep.cache_hits}×`} />
-                  <MetaItem
-                    label="LLM Tokens"
-                    value={selectedStep.llm_tokens ? selectedStep.llm_tokens.toLocaleString() : "0"}
-                  />
-                  <MetaItem label="Estimated Step Cost" value={formatUsd(selectedStep.estimated_cost_usd)} />
-                  <MetaItem
-                    label="Attempts Used"
-                    value={`${selectedStep.attempt_count} / ${selectedStep.max_retries + 1}`}
-                  />
-                  <MetaItem label="Duration" value={formatMs(selectedStep.duration_ms)} />
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <MetaItem
+                      label="Idempotency Key"
+                      value={selectedStep.idempotency_key}
+                      copyable
+                      icon={<Database className="w-3 h-3" />}
+                    />
+                    <MetaItem label="Cache Hits (Saved)" value={`${selectedStep.cache_hits}×`} />
+                    <MetaItem
+                      label="LLM Tokens"
+                      value={selectedStep.llm_tokens ? selectedStep.llm_tokens.toLocaleString() : "0"}
+                    />
+                    <MetaItem label="Estimated Step Cost" value={formatUsd(selectedStep.estimated_cost_usd)} />
+                    <MetaItem
+                      label="Attempts Used"
+                      value={`${selectedStep.attempt_count} / ${selectedStep.max_retries + 1}`}
+                    />
+                    <MetaItem label="Duration" value={formatMs(selectedStep.duration_ms)} />
+                  </div>
+                  <div className="px-3 py-2 rounded-md border border-status-amber/25 bg-status-amber-bg text-[11px] text-fg-secondary leading-relaxed">
+                    <strong className="text-status-amber font-medium">Execution semantics:</strong>{" "}
+                    Steps are checkpointed <em>at-least-once</em>. If your process crashes after calling Stripe or sending an email but before saving the checkpoint, Savestate re-invokes the step with the same{" "}
+                    <code className="font-mono text-fg">idempotency_key</code>. Forward{" "}
+                    <code className="font-mono text-fg">current_idempotency_key()</code> to external APIs for end-to-end deduplication.
+                  </div>
                 </div>
               )}
             </div>

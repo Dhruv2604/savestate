@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 import urllib.error
@@ -18,15 +19,16 @@ def safe_json_dumps(value: Any) -> str:
 
 
 class LocalSQLiteBackend:
-    """Zero-infrastructure local SQLite checkpoint store for dev & single-node jobs."""
+    """Zero-infrastructure local SQLite checkpoint & durable job store."""
 
     def __init__(self, db_path: str | Path = "savestate_local.db") -> None:
         self.db_path = str(db_path)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
         return conn
 
     def _init_schema(self) -> None:
@@ -48,6 +50,7 @@ class LocalSQLiteBackend:
                 CREATE TABLE IF NOT EXISTS steps (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     workflow_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL DEFAULT 0,
                     step_name TEXT NOT NULL,
                     status TEXT NOT NULL,
                     input_json TEXT,
@@ -70,6 +73,22 @@ class LocalSQLiteBackend:
                     finished_at TEXT,
                     UNIQUE(workflow_id, step_name),
                     UNIQUE(workflow_id, idempotency_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS replay_jobs (
+                    id TEXT PRIMARY KEY,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    from_step TEXT,
+                    reason TEXT NOT NULL DEFAULT 'replay',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    run_after TEXT NOT NULL,
+                    worker_id TEXT,
+                    claimed_at TEXT,
+                    finished_at TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -173,13 +192,14 @@ class LocalSQLiteBackend:
                 conn.execute(
                     """
                     INSERT INTO steps (
-                        workflow_id, step_name, status, input_json, attempt_count,
+                        workflow_id, step_index, step_name, status, input_json, attempt_count,
                         max_retries, idempotency_key, estimated_cost_usd, llm_tokens,
                         is_llm_step, started_at
-                    ) VALUES (?, ?, 'running', ?, 1, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, 'running', ?, 1, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         workflow_id,
+                        step_index,
                         step_name,
                         safe_json_dumps(input_payload),
                         max_retries,
@@ -277,9 +297,84 @@ class LocalSQLiteBackend:
                 ),
             )
 
+    def enqueue_job(
+        self,
+        workflow_id: str,
+        workflow_name: str,
+        from_step: Optional[str] = None,
+        reason: str = "retry",
+        delay_seconds: float = 0.0,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        now = datetime.now(timezone.utc)
+        run_after = (now + timedelta(seconds=max(0.0, delay_seconds))).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO replay_jobs (
+                    id, workflow_id, workflow_name, from_step, reason,
+                    status, payload_json, run_after, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    workflow_id,
+                    workflow_name,
+                    from_step,
+                    reason,
+                    safe_json_dumps(payload or {}),
+                    run_after,
+                    now.isoformat(),
+                ),
+            )
+        return {"id": job_id, "workflow_id": workflow_id, "workflow_name": workflow_name, "run_after": run_after}
+
+    def claim_job(
+        self,
+        worker_id: str,
+        workflow_names: Optional[list[str]] = None,
+    ) -> Optional[dict[str, Any]]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            sql = "SELECT * FROM replay_jobs WHERE status = 'queued' AND run_after <= ?"
+            params: list[Any] = [now]
+            if workflow_names:
+                placeholders = ",".join("?" for _ in workflow_names)
+                sql += f" AND workflow_name IN ({placeholders})"
+                params.extend(workflow_names)
+            sql += " ORDER BY run_after ASC, created_at ASC LIMIT 1"
+            row = conn.execute(sql, params).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            cur = conn.execute(
+                "UPDATE replay_jobs SET status = 'claimed', worker_id = ?, claimed_at = ? WHERE id = ? AND status = 'queued'",
+                (worker_id, now, row["id"]),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            d = dict(row)
+            d["payload"] = json.loads(d.get("payload_json") or "{}")
+            return d
+
+    def complete_job(
+        self,
+        job_id: str,
+        status: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE replay_jobs SET status = ?, finished_at = ?, error_message = ? WHERE id = ?",
+                (status, utc_now_iso(), error_message, job_id),
+            )
+
 
 class HttpServerBackend:
-    """Connects the Python SDK directly to the Savestate FastAPI server."""
+    """Connects the Python SDK & SavestateWorker to the Savestate FastAPI server."""
 
     def __init__(self, api_url: str, api_key: Optional[str] = None, timeout: float = 10.0) -> None:
         self.api_url = api_url.rstrip("/")
@@ -425,4 +520,50 @@ class HttpServerBackend:
                 "retry_schedule": retry_schedule,
                 "duration_ms": duration_ms,
             },
+        )
+
+    def enqueue_job(
+        self,
+        workflow_id: str,
+        workflow_name: str,
+        from_step: Optional[str] = None,
+        reason: str = "retry",
+        delay_seconds: float = 0.0,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/jobs/enqueue",
+            {
+                "workflow_id": workflow_id,
+                "workflow_name": workflow_name,
+                "from_step": from_step,
+                "reason": reason,
+                "delay_seconds": delay_seconds,
+                "payload": payload or {},
+            },
+        )
+
+    def claim_job(
+        self,
+        worker_id: str,
+        workflow_names: Optional[list[str]] = None,
+    ) -> Optional[dict[str, Any]]:
+        res = self._request(
+            "POST",
+            "/jobs/claim",
+            {"worker_id": worker_id, "workflow_names": workflow_names or []},
+        )
+        return res.get("job")
+
+    def complete_job(
+        self,
+        job_id: str,
+        status: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        self._request(
+            "POST",
+            f"/jobs/{job_id}/complete",
+            {"status": status, "error_message": error_message},
         )

@@ -26,7 +26,23 @@ F = TypeVar("F", bound=Callable[..., Any])
 _active_run: contextvars.ContextVar[Optional["WorkflowRun"]] = contextvars.ContextVar(
     "savestate_active_run", default=None
 )
+_active_idempotency_key: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "savestate_active_idempotency_key", default=None
+)
 _default_client: Optional["SavestateClient"] = None
+
+
+def current_idempotency_key() -> Optional[str]:
+    """
+    Returns the deterministic idempotency key for the currently executing @durable_step.
+
+    CRITICAL FOR EXTERNAL SIDE EFFECTS (Stripe, Resend, SQL ledger writes):
+    Savestate checkpoints provide *at-least-once* step execution. If your app calls
+    Stripe, succeeds, and crashes *before* Savestate writes the checkpoint, the retry
+    will invoke your function again. Always forward `current_idempotency_key()` as
+    Stripe's `idempotency_key` (or equivalent external deduplication key).
+    """
+    return _active_idempotency_key.get()
 
 
 def _derive_idempotency_key(
@@ -65,6 +81,7 @@ class WorkflowRun:
         self._step_counter = 0
         self._token: Optional[contextvars.Token[Optional["WorkflowRun"]]] = None
         self._failed = False
+        self._retrying = False
 
     def next_step_index(self) -> int:
         idx = self._step_counter
@@ -74,6 +91,9 @@ class WorkflowRun:
     def mark_failed(self) -> None:
         self._failed = True
 
+    def mark_retrying(self) -> None:
+        self._retrying = True
+
     def __enter__(self) -> "WorkflowRun":
         self.client.backend.ensure_workflow(self.run_id, self.name, self.metadata)
         self._token = _active_run.set(self)
@@ -81,7 +101,12 @@ class WorkflowRun:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         try:
-            final_status = "failed" if (exc is not None or self._failed) else "completed"
+            if self._retrying:
+                final_status = "retrying"
+            elif exc is not None or self._failed:
+                final_status = "failed"
+            else:
+                final_status = "completed"
             self.client.backend.finish_workflow(self.run_id, final_status)
         finally:
             if self._token is not None:
@@ -141,7 +166,6 @@ class SavestateClient:
     ) -> Any:
         run = _active_run.get()
         if run is None:
-            # Allow standalone calls outside an explicit run context
             return fn(*args, **kwargs)
 
         step_index = run.next_step_index()
@@ -161,8 +185,13 @@ class SavestateClient:
 
         schedule = backoff_schedule or self.default_backoff_schedule
         payload = _serialize_inputs(args, kwargs)
-        retries_used = 0
-        planned_delays: list[float] = []
+        prior_attempts = int(cached.get("attempt_count") or 0) if cached else 0
+        retries_used = prior_attempts
+        planned_delays: list[float] = (
+            json.loads(cached.get("retry_schedule_json") or "[]")
+            if cached and isinstance(cached.get("retry_schedule_json"), str)
+            else list(cached.get("retry_schedule") or []) if cached else []
+        )
 
         while True:
             self.backend.start_step(
@@ -176,6 +205,7 @@ class SavestateClient:
                 llm_tokens=llm_tokens,
                 is_llm_step=is_llm_step,
             )
+            key_token = _active_idempotency_key.set(idem_key)
             t0 = time.perf_counter()
             try:
                 result = fn(*args, **kwargs)
@@ -210,12 +240,12 @@ class SavestateClient:
                     error_type=f"{type(exc).__name__} · {reason}",
                     error_trace=traceback.format_exc(),
                     is_permanent=is_permanent,
-                    will_retry=can_retry and execute_retries_inline,
+                    will_retry=can_retry,
                     next_retry_at=next_retry_at,
                     retry_schedule=planned_delays,
                     duration_ms=duration_ms,
                 )
-                if not can_retry or not execute_retries_inline:
+                if not can_retry:
                     run.mark_failed()
                     raise StepExhaustedError(
                         step_name=step_name,
@@ -224,8 +254,29 @@ class SavestateClient:
                         permanent=is_permanent,
                     ) from exc
 
+                if not execute_retries_inline:
+                    # Durable retry mode: persist job to queue so ANY SavestateWorker picks it up
+                    # even if this process crashes during the backoff delay.
+                    self.backend.enqueue_job(
+                        workflow_id=run.run_id,
+                        workflow_name=run.name,
+                        from_step=step_name,
+                        reason="retry",
+                        delay_seconds=delay,
+                        payload={"metadata": run.metadata},
+                    )
+                    run.mark_retrying()
+                    raise StepExhaustedError(
+                        step_name=step_name,
+                        original_error=exc,
+                        attempts=retries_used + 1,
+                        permanent=False,
+                    ) from exc
+
                 self.sleep_fn(delay)
                 retries_used += 1
+            finally:
+                _active_idempotency_key.reset(key_token)
 
     def durable_step(
         self,
@@ -241,7 +292,7 @@ class SavestateClient:
         is_llm_step: bool = False,
         execute_retries_inline: bool = True,
     ) -> Callable[[F], F]:
-        """Decorator that checkpoints a step's output, enforces idempotency, and retries smartly."""
+        """Decorator that checkpoints a step's output, provides `current_idempotency_key()`, and retries smartly."""
 
         def decorator(fn: F) -> F:
             resolved_name = name or fn.__name__
@@ -250,7 +301,6 @@ class SavestateClient:
 
                 @functools.wraps(fn)
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                    # Run sync checkpoint book-keeping around the awaited coroutine
                     run = _active_run.get()
                     if run is None:
                         return await fn(*args, **kwargs)
@@ -270,7 +320,7 @@ class SavestateClient:
 
                     schedule = backoff_schedule or self.default_backoff_schedule
                     payload = _serialize_inputs(args, kwargs)
-                    retries_used = 0
+                    retries_used = int(cached.get("attempt_count") or 0) if cached else 0
                     planned_delays: list[float] = []
                     while True:
                         self.backend.start_step(
@@ -284,6 +334,7 @@ class SavestateClient:
                             llm_tokens=llm_tokens,
                             is_llm_step=is_llm_step,
                         )
+                        key_token = _active_idempotency_key.set(idem_key)
                         t0 = time.perf_counter()
                         try:
                             result = await fn(*args, **kwargs)
@@ -318,12 +369,12 @@ class SavestateClient:
                                 error_type=f"{type(exc).__name__} · {reason}",
                                 error_trace=traceback.format_exc(),
                                 is_permanent=is_permanent,
-                                will_retry=can_retry and execute_retries_inline,
+                                will_retry=can_retry,
                                 next_retry_at=next_retry_at,
                                 retry_schedule=planned_delays,
                                 duration_ms=duration_ms,
                             )
-                            if not can_retry or not execute_retries_inline:
+                            if not can_retry:
                                 run.mark_failed()
                                 raise StepExhaustedError(
                                     step_name=resolved_name,
@@ -331,8 +382,26 @@ class SavestateClient:
                                     attempts=retries_used + 1,
                                     permanent=is_permanent,
                                 ) from exc
+                            if not execute_retries_inline:
+                                self.backend.enqueue_job(
+                                    workflow_id=run.run_id,
+                                    workflow_name=run.name,
+                                    from_step=resolved_name,
+                                    reason="retry",
+                                    delay_seconds=delay,
+                                    payload={"metadata": run.metadata},
+                                )
+                                run.mark_retrying()
+                                raise StepExhaustedError(
+                                    step_name=resolved_name,
+                                    original_error=exc,
+                                    attempts=retries_used + 1,
+                                    permanent=False,
+                                ) from exc
                             await asyncio.sleep(delay)
                             retries_used += 1
+                        finally:
+                            _active_idempotency_key.reset(key_token)
 
                 return async_wrapper  # type: ignore[return-value]
 

@@ -91,25 +91,32 @@ def test_qa_idempotency_and_value_error_fail_fast(tmp_path: Path):
 
 def test_qa_security_require_auth_and_roi_integrity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SAVESTATE_DB_PATH", str(tmp_path / "sec.db"))
-    monkeypatch.setenv("SAVESTATE_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("SAVESTATE_REQUIRE_AUTH", "false")
     from app.main import app  # noqa: E402
 
     with TestClient(app) as tc:
-        # Unauthenticated protected calls MUST return 401
+        # Bootstrap one API key while initializing workspace
+        key = tc.post("/api-keys", json={"name": "qa-key"}).json()["secret"]
+        headers = {"X-API-Key": key}
+
+        # Enable strict production auth
+        monkeypatch.setenv("SAVESTATE_REQUIRE_AUTH", "true")
+
+        # Unauthenticated protected calls (including /api-keys and /runs reads) MUST return 401
+        assert tc.get("/runs").status_code == 401
+        assert tc.post("/api-keys", json={"name": "evil"}).status_code == 401
         assert tc.post("/runs", json={"name": "unauth"}).status_code == 401
         assert tc.post("/runs/run_inv_8842/replay", json={"from_step": "charge_stripe_card"}).status_code == 401
         assert tc.delete("/runs/run_inv_8842").status_code == 401
 
-        # Create key and confirm authenticated replay works and ROI stays valid/non-negative
-        key = tc.post("/api-keys", json={"name": "qa-key"}).json()["secret"]
-        headers = {"X-API-Key": key}
+        # Authenticated replay works and ROI stays valid/non-negative
         res = tc.post(
             "/runs/run_inv_8842/replay",
             json={"from_step": "charge_stripe_card", "outcome": "succeed"},
             headers=headers,
         )
         assert res.status_code == 200
-        summary = tc.get("/runs").json()["summary"]
+        summary = tc.get("/runs", headers=headers).json()["summary"]
         assert not math.isnan(summary["saved_cost_usd"])
         assert summary["saved_cost_usd"] >= 0
         assert summary["saved_llm_calls"] >= 0
@@ -119,9 +126,9 @@ def test_qa_security_require_auth_and_roi_integrity(tmp_path: Path, monkeypatch:
         demo = tc.post(
             "/runs/demo",
             json={"failure_mode": "rate_limit_429", "customer_email": "₹test@example.com", "amount_usd": 480},
+            headers=headers,
         )
         assert demo.status_code == 200
         assert demo.json()["status"] == "retrying"
 
-        # Cleanup auth test env
         monkeypatch.setenv("SAVESTATE_REQUIRE_AUTH", "false")
