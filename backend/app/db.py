@@ -162,7 +162,7 @@ def connect() -> Iterator[Any]:
                 "DATABASE_URL points to PostgreSQL but psycopg is not installed. "
                 "Install it with: pip install 'psycopg[binary]>=3.2.0'"
             ) from exc
-        raw = psycopg.connect(get_database_url(), row_factory=dict_row)
+        raw = psycopg.connect(get_database_url(), row_factory=dict_row, prepare_threshold=None)
         wrapper = _PGConnectionWrapper(raw)
         try:
             yield wrapper

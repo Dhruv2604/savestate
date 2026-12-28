@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS api_keys (
     revoked         BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS tenant_id       TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS project_id      TEXT;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS rotated_from_id TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys (tenant_id);
 
 CREATE TABLE IF NOT EXISTS workflows (
@@ -75,6 +79,10 @@ CREATE TABLE IF NOT EXISTS workflows (
     resumed_from_step   TEXT,
     metadata_json       JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS tenant_id        TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS project_id       TEXT;
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS workflow_version TEXT NOT NULL DEFAULT 'v1';
 
 CREATE INDEX IF NOT EXISTS idx_workflows_tenant_status_started
     ON workflows (tenant_id, status, started_at DESC);
@@ -108,6 +116,9 @@ CREATE TABLE IF NOT EXISTS steps (
     UNIQUE (workflow_id, step_name),
     UNIQUE (workflow_id, idempotency_key)
 );
+
+ALTER TABLE steps ADD COLUMN IF NOT EXISTS lease_owner      TEXT;
+ALTER TABLE steps ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS idx_steps_workflow ON steps (workflow_id, step_index);
 
