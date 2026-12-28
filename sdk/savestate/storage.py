@@ -9,9 +9,16 @@ from typing import Any, Optional
 import urllib.error
 import urllib.request
 
+from .errors import WorkflowVersionMismatchError
+from .state import can_transition
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now().isoformat()
 
 
 def safe_json_dumps(value: Any) -> str:
@@ -19,14 +26,14 @@ def safe_json_dumps(value: Any) -> str:
 
 
 class LocalSQLiteBackend:
-    """Zero-infrastructure local SQLite checkpoint & durable job store."""
+    """Zero-infrastructure local SQLite checkpoint, lease, worker & durable job store."""
 
     def __init__(self, db_path: str | Path = "savestate_local.db") -> None:
         self.db_path = str(db_path)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         return conn
@@ -38,6 +45,7 @@ class LocalSQLiteBackend:
                 CREATE TABLE IF NOT EXISTS workflows (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    workflow_version TEXT NOT NULL DEFAULT 'v1',
                     status TEXT NOT NULL,
                     started_at TEXT NOT NULL,
                     finished_at TEXT,
@@ -69,6 +77,8 @@ class LocalSQLiteBackend:
                     is_llm_step INTEGER NOT NULL DEFAULT 0,
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     cache_hits INTEGER NOT NULL DEFAULT 0,
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
                     started_at TEXT,
                     finished_at TEXT,
                     UNIQUE(workflow_id, step_name),
@@ -85,19 +95,50 @@ class LocalSQLiteBackend:
                     payload_json TEXT NOT NULL DEFAULT '{}',
                     run_after TEXT NOT NULL,
                     worker_id TEXT,
+                    lease_expires_at TEXT,
                     claimed_at TEXT,
                     finished_at TEXT,
                     error_message TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS workers (
+                    id TEXT PRIMARY KEY,
+                    hostname TEXT,
+                    workflow_names_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'online',
+                    last_heartbeat_at TEXT NOT NULL,
+                    started_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS execution_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workflow_id TEXT NOT NULL,
+                    step_name TEXT,
+                    level TEXT NOT NULL DEFAULT 'info',
+                    message TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            # Lightweight migrations for older local DBs
+            for tbl, col, ddl in (
+                ("workflows", "workflow_version", "TEXT NOT NULL DEFAULT 'v1'"),
+                ("steps", "lease_owner", "TEXT"),
+                ("steps", "lease_expires_at", "TEXT"),
+                ("replay_jobs", "lease_expires_at", "TEXT"),
+            ):
+                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
 
     def ensure_workflow(
         self,
         workflow_id: str,
         name: str,
         metadata: Optional[dict[str, Any]] = None,
+        workflow_version: str = "v1",
+        on_version_mismatch: str = "error",
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect() as conn:
@@ -105,24 +146,39 @@ class LocalSQLiteBackend:
             if row is None:
                 conn.execute(
                     """
-                    INSERT INTO workflows (id, name, status, started_at, metadata_json)
-                    VALUES (?, ?, 'running', ?, ?)
+                    INSERT INTO workflows (id, name, workflow_version, status, started_at, metadata_json)
+                    VALUES (?, ?, ?, 'running', ?, ?)
                     """,
-                    (workflow_id, name, now, safe_json_dumps(metadata or {})),
+                    (workflow_id, name, workflow_version, now, safe_json_dumps(metadata or {})),
                 )
             else:
-                conn.execute(
-                    "UPDATE workflows SET status = 'running', finished_at = NULL WHERE id = ?",
-                    (workflow_id,),
-                )
+                stored_ver = row["workflow_version"] or "v1"
+                if stored_ver != workflow_version:
+                    if on_version_mismatch == "reset":
+                        conn.execute("DELETE FROM steps WHERE workflow_id = ?", (workflow_id,))
+                        conn.execute(
+                            "UPDATE workflows SET workflow_version = ?, status = 'running', finished_at = NULL WHERE id = ?",
+                            (workflow_version, workflow_id),
+                        )
+                    else:
+                        raise WorkflowVersionMismatchError(workflow_id, stored_ver, workflow_version)
+                else:
+                    conn.execute(
+                        "UPDATE workflows SET status = 'running', finished_at = NULL WHERE id = ?",
+                        (workflow_id,),
+                    )
             row = conn.execute("SELECT * FROM workflows WHERE id = ?", (workflow_id,)).fetchone()
             return dict(row)
 
     def finish_workflow(self, workflow_id: str, status: str) -> None:
         with self._connect() as conn:
+            row = conn.execute("SELECT status FROM workflows WHERE id = ?", (workflow_id,)).fetchone()
+            if row and not can_transition(row["status"], status):
+                return
+            finished = utc_now_iso() if status in ("completed", "failed", "cancelled") else None
             conn.execute(
                 "UPDATE workflows SET status = ?, finished_at = ? WHERE id = ?",
-                (status, utc_now_iso(), workflow_id),
+                (status, finished, workflow_id),
             )
 
     def get_step(
@@ -167,7 +223,7 @@ class LocalSQLiteBackend:
                     saved_tokens = saved_tokens + ?
                 WHERE id = ?
                 """,
-                (estimated_cost_usd, 1 if is_llm_step else 0, llm_tokens, workflow_id),
+                (max(0.0, estimated_cost_usd), 1 if is_llm_step else 0, max(0, llm_tokens), workflow_id),
             )
 
     def start_step(
@@ -176,16 +232,21 @@ class LocalSQLiteBackend:
         step_name: str,
         step_index: int,
         idempotency_key: str,
-        input_payload: Any,
+        input_payload_raw: str,
         max_retries: int,
         estimated_cost_usd: float,
         llm_tokens: int,
         is_llm_step: bool,
+        lease_owner: Optional[str] = None,
+        lease_seconds: float = 120.0,
     ) -> int:
-        now = utc_now_iso()
+        now_dt = utc_now()
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT id, attempt_count FROM steps WHERE workflow_id = ? AND step_name = ?",
+                "SELECT id, status, attempt_count, lease_owner, lease_expires_at FROM steps WHERE workflow_id = ? AND step_name = ?",
                 (workflow_id, step_name),
             ).fetchone()
             if existing is None:
@@ -194,23 +255,38 @@ class LocalSQLiteBackend:
                     INSERT INTO steps (
                         workflow_id, step_index, step_name, status, input_json, attempt_count,
                         max_retries, idempotency_key, estimated_cost_usd, llm_tokens,
-                        is_llm_step, started_at
-                    ) VALUES (?, ?, ?, 'running', ?, 1, ?, ?, ?, ?, ?, ?)
+                        is_llm_step, lease_owner, lease_expires_at, started_at
+                    ) VALUES (?, ?, ?, 'running', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         workflow_id,
                         step_index,
                         step_name,
-                        safe_json_dumps(input_payload),
+                        input_payload_raw,
                         max_retries,
                         idempotency_key,
                         estimated_cost_usd,
                         llm_tokens,
                         1 if is_llm_step else 0,
+                        lease_owner or "local",
+                        lease_exp,
                         now,
                     ),
                 )
                 return 1
+            # Reject concurrent execution if another active worker holds an unexpired lease
+            if (
+                existing["status"] == "running"
+                and existing["lease_expires_at"]
+                and existing["lease_expires_at"] > now
+                and existing["lease_owner"]
+                and existing["lease_owner"] != (lease_owner or "local")
+            ):
+                from .errors import IdempotencyViolationError
+
+                raise IdempotencyViolationError(
+                    f"Step '{step_name}' in execution '{workflow_id}' is currently leased by worker '{existing['lease_owner']}'"
+                )
             next_attempt = int(existing["attempt_count"]) + 1
             conn.execute(
                 """
@@ -222,10 +298,12 @@ class LocalSQLiteBackend:
                     error_type = NULL,
                     error_trace = NULL,
                     next_retry_at = NULL,
+                    lease_owner = ?,
+                    lease_expires_at = ?,
                     started_at = ?
                 WHERE id = ?
                 """,
-                (safe_json_dumps(input_payload), next_attempt, now, existing["id"]),
+                (input_payload_raw, next_attempt, lease_owner or "local", lease_exp, now, existing["id"]),
             )
             return next_attempt
 
@@ -233,7 +311,7 @@ class LocalSQLiteBackend:
         self,
         workflow_id: str,
         step_name: str,
-        output_payload: Any,
+        output_payload_raw: str,
         duration_ms: int,
     ) -> None:
         with self._connect() as conn:
@@ -247,10 +325,12 @@ class LocalSQLiteBackend:
                     error_type = NULL,
                     error_trace = NULL,
                     next_retry_at = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     finished_at = ?
                 WHERE workflow_id = ? AND step_name = ?
                 """,
-                (safe_json_dumps(output_payload), duration_ms, utc_now_iso(), workflow_id, step_name),
+                (output_payload_raw, duration_ms, utc_now_iso(), workflow_id, step_name),
             )
 
     def fail_step(
@@ -279,6 +359,8 @@ class LocalSQLiteBackend:
                     next_retry_at = ?,
                     retry_schedule_json = ?,
                     duration_ms = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     finished_at = ?
                 WHERE workflow_id = ? AND step_name = ?
                 """,
@@ -297,6 +379,57 @@ class LocalSQLiteBackend:
                 ),
             )
 
+    def append_log(self, workflow_id: str, message: str, *, step_name: Optional[str] = None, level: str = "info") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO execution_logs (workflow_id, step_name, level, message, created_at) VALUES (?, ?, ?, ?, ?)",
+                (workflow_id, step_name, level, message, utc_now_iso()),
+            )
+
+    def register_worker(self, worker_id: str, workflow_names: list[str], hostname: str = "local") -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO workers (id, hostname, workflow_names_json, status, last_heartbeat_at, started_at)
+                VALUES (?, ?, ?, 'online', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    workflow_names_json = excluded.workflow_names_json,
+                    status = 'online',
+                    last_heartbeat_at = excluded.last_heartbeat_at
+                """,
+                (worker_id, hostname, safe_json_dumps(workflow_names), now, now),
+            )
+
+    def heartbeat_worker(self, worker_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE workers SET status = 'online', last_heartbeat_at = ? WHERE id = ?",
+                (utc_now_iso(), worker_id),
+            )
+
+    def reclaim_expired_leases(self) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE replay_jobs
+                SET status = 'queued', worker_id = NULL, claimed_at = NULL, lease_expires_at = NULL
+                WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE steps
+                SET status = 'retrying', lease_owner = NULL, lease_expires_at = NULL
+                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+                """,
+                (now,),
+            )
+            return int(cur.rowcount or 0)
+
     def enqueue_job(
         self,
         workflow_id: str,
@@ -307,7 +440,7 @@ class LocalSQLiteBackend:
         payload: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         job_id = f"job_{uuid.uuid4().hex[:10]}"
-        now = datetime.now(timezone.utc)
+        now = utc_now()
         run_after = (now + timedelta(seconds=max(0.0, delay_seconds))).isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -334,8 +467,11 @@ class LocalSQLiteBackend:
         self,
         worker_id: str,
         workflow_names: Optional[list[str]] = None,
+        lease_seconds: float = 120.0,
     ) -> Optional[dict[str, Any]]:
-        now = utc_now_iso()
+        now_dt = utc_now()
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             sql = "SELECT * FROM replay_jobs WHERE status = 'queued' AND run_after <= ?"
@@ -347,16 +483,19 @@ class LocalSQLiteBackend:
             sql += " ORDER BY run_after ASC, created_at ASC LIMIT 1"
             row = conn.execute(sql, params).fetchone()
             if row is None:
-                conn.commit()
                 return None
             cur = conn.execute(
-                "UPDATE replay_jobs SET status = 'claimed', worker_id = ?, claimed_at = ? WHERE id = ? AND status = 'queued'",
-                (worker_id, now, row["id"]),
+                """
+                UPDATE replay_jobs
+                SET status = 'claimed', worker_id = ?, claimed_at = ?, lease_expires_at = ?
+                WHERE id = ? AND status = 'queued'
+                """,
+                (worker_id, now, lease_exp, row["id"]),
             )
-            conn.commit()
             if cur.rowcount == 0:
                 return None
             d = dict(row)
+            d["lease_expires_at"] = lease_exp
             d["payload"] = json.loads(d.get("payload_json") or "{}")
             return d
 
@@ -368,13 +507,13 @@ class LocalSQLiteBackend:
     ) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE replay_jobs SET status = ?, finished_at = ?, error_message = ? WHERE id = ?",
+                "UPDATE replay_jobs SET status = ?, finished_at = ?, lease_expires_at = NULL, error_message = ? WHERE id = ?",
                 (status, utc_now_iso(), error_message, job_id),
             )
 
 
 class HttpServerBackend:
-    """Connects the Python SDK & SavestateWorker to the Savestate FastAPI server."""
+    """Connects the Python SDK & SavestateWorker to the SaveState FastAPI server."""
 
     def __init__(self, api_url: str, api_key: Optional[str] = None, timeout: float = 10.0) -> None:
         self.api_url = api_url.rstrip("/")
@@ -394,13 +533,17 @@ class HttpServerBackend:
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Savestate server HTTP {exc.code} on {method} {path}: {detail}") from exc
+            if exc.code == 409 and "version mismatch" in detail.lower():
+                raise WorkflowVersionMismatchError("remote", "stored", "requested") from exc
+            raise RuntimeError(f"SaveState server HTTP {exc.code} on {method} {path}: {detail}") from exc
 
     def ensure_workflow(
         self,
         workflow_id: str,
         name: str,
         metadata: Optional[dict[str, Any]] = None,
+        workflow_version: str = "v1",
+        on_version_mismatch: str = "error",
     ) -> dict[str, Any]:
         return self._request(
             "POST",
@@ -408,6 +551,8 @@ class HttpServerBackend:
             {
                 "id": workflow_id,
                 "name": name,
+                "workflow_version": workflow_version,
+                "on_version_mismatch": on_version_mismatch,
                 "trigger_source": "python_sdk",
                 "metadata": metadata or {},
             },
@@ -454,12 +599,15 @@ class HttpServerBackend:
         step_name: str,
         step_index: int,
         idempotency_key: str,
-        input_payload: Any,
+        input_payload_raw: str,
         max_retries: int,
         estimated_cost_usd: float,
         llm_tokens: int,
         is_llm_step: bool,
+        lease_owner: Optional[str] = None,
+        lease_seconds: float = 120.0,
     ) -> int:
+        parsed_input = json.loads(input_payload_raw) if input_payload_raw else None
         res = self._request(
             "POST",
             f"/runs/{workflow_id}/steps/{step_name}/checkpoint",
@@ -467,11 +615,13 @@ class HttpServerBackend:
                 "action": "start",
                 "step_index": step_index,
                 "idempotency_key": idempotency_key,
-                "input": input_payload,
+                "input": parsed_input,
                 "max_retries": max_retries,
                 "estimated_cost_usd": estimated_cost_usd,
                 "llm_tokens": llm_tokens,
                 "is_llm_step": is_llm_step,
+                "lease_owner": lease_owner,
+                "lease_seconds": lease_seconds,
             },
         )
         return int(res.get("attempt_count", 1))
@@ -480,15 +630,16 @@ class HttpServerBackend:
         self,
         workflow_id: str,
         step_name: str,
-        output_payload: Any,
+        output_payload_raw: str,
         duration_ms: int,
     ) -> None:
+        parsed_output = json.loads(output_payload_raw) if output_payload_raw else None
         self._request(
             "POST",
             f"/runs/{workflow_id}/steps/{step_name}/checkpoint",
             {
                 "action": "succeed",
-                "output": output_payload,
+                "output": parsed_output,
                 "duration_ms": duration_ms,
             },
         )
@@ -522,6 +673,30 @@ class HttpServerBackend:
             },
         )
 
+    def append_log(self, workflow_id: str, message: str, *, step_name: Optional[str] = None, level: str = "info") -> None:
+        try:
+            self._request(
+                "POST",
+                f"/runs/{workflow_id}/logs",
+                {"step_name": step_name, "level": level, "message": message},
+            )
+        except Exception:
+            pass
+
+    def register_worker(self, worker_id: str, workflow_names: list[str], hostname: str = "remote") -> None:
+        self._request(
+            "POST",
+            "/workers/heartbeat",
+            {"worker_id": worker_id, "workflow_names": workflow_names, "hostname": hostname},
+        )
+
+    def heartbeat_worker(self, worker_id: str) -> None:
+        self._request("POST", "/workers/heartbeat", {"worker_id": worker_id})
+
+    def reclaim_expired_leases(self) -> int:
+        res = self._request("POST", "/workers/reclaim-leases", {})
+        return int(res.get("reclaimed", 0))
+
     def enqueue_job(
         self,
         workflow_id: str,
@@ -548,11 +723,16 @@ class HttpServerBackend:
         self,
         worker_id: str,
         workflow_names: Optional[list[str]] = None,
+        lease_seconds: float = 120.0,
     ) -> Optional[dict[str, Any]]:
         res = self._request(
             "POST",
             "/jobs/claim",
-            {"worker_id": worker_id, "workflow_names": workflow_names or []},
+            {
+                "worker_id": worker_id,
+                "workflow_names": workflow_names or [],
+                "lease_seconds": lease_seconds,
+            },
         )
         return res.get("job")
 

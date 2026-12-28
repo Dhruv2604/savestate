@@ -7,7 +7,7 @@ export function formatMs(ms: number): string {
 }
 
 export function formatUsd(val: number): string {
-  const num = val || 0;
+  const num = Math.max(0, Number.isFinite(val) ? val : 0);
   return `$${num.toFixed(num > 0 && num < 0.01 ? 4 : 3)}`;
 }
 
@@ -15,6 +15,13 @@ export function formatTokens(n: number): string {
   if (!n) return "0";
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function formatRelative(iso: string | null): string {
@@ -38,7 +45,7 @@ export function runDisplayStatus(run: WorkflowRun): {
   if (run.status === "completed" && run.replay_count > 0) {
     return {
       key: "resumed",
-      label: "Resumed",
+      label: "Recovered",
       dot: "bg-status-blue",
       text: "text-status-blue",
       badge: "bg-status-blue-bg text-status-blue border-status-blue/30",
@@ -58,7 +65,7 @@ export function workflowMeta(status: WorkflowStatus): {
     case "completed":
       return {
         key: "completed",
-        label: "Succeeded",
+        label: "Completed",
         dot: "bg-status-green",
         text: "text-status-green",
         badge: "bg-status-green-bg text-status-green border-status-green/30",
@@ -79,6 +86,38 @@ export function workflowMeta(status: WorkflowStatus): {
         text: "text-status-amber",
         badge: "bg-status-amber-bg text-status-amber border-status-amber/30",
       };
+    case "queued":
+      return {
+        key: "queued",
+        label: "Queued",
+        dot: "bg-status-violet dot-pulse",
+        text: "text-status-violet",
+        badge: "bg-status-violet-bg text-status-violet border-status-violet/30",
+      };
+    case "paused":
+      return {
+        key: "paused",
+        label: "Paused",
+        dot: "bg-status-amber",
+        text: "text-status-amber",
+        badge: "bg-status-amber-bg text-status-amber border-status-amber/30",
+      };
+    case "cancelled":
+      return {
+        key: "cancelled",
+        label: "Cancelled",
+        dot: "bg-fg-dim",
+        text: "text-fg-muted",
+        badge: "bg-elevated text-fg-muted border-line-strong",
+      };
+    case "pending":
+      return {
+        key: "pending",
+        label: "Pending",
+        dot: "bg-fg-dim",
+        text: "text-fg-muted",
+        badge: "bg-elevated text-fg-muted border-line-strong",
+      };
     case "running":
     default:
       return {
@@ -98,41 +137,17 @@ export function stepMeta(status: StepStatus): {
 } {
   switch (status) {
     case "cached":
-      return {
-        label: "Cached",
-        dot: "bg-status-green",
-        badge: "bg-status-green-bg text-status-green border-status-green/30",
-      };
+      return { label: "Cached", dot: "bg-status-green", badge: "bg-status-green-bg text-status-green border-status-green/30" };
     case "succeeded":
-      return {
-        label: "Succeeded",
-        dot: "bg-status-green",
-        badge: "bg-status-green-bg text-status-green border-status-green/30",
-      };
+      return { label: "Succeeded", dot: "bg-status-green", badge: "bg-status-green-bg text-status-green border-status-green/30" };
     case "failed":
-      return {
-        label: "Failed",
-        dot: "bg-status-red",
-        badge: "bg-status-red-bg text-status-red border-status-red/30",
-      };
+      return { label: "Failed", dot: "bg-status-red", badge: "bg-status-red-bg text-status-red border-status-red/30" };
     case "retrying":
-      return {
-        label: "Retrying",
-        dot: "bg-status-amber dot-pulse",
-        badge: "bg-status-amber-bg text-status-amber border-status-amber/30",
-      };
+      return { label: "Retrying", dot: "bg-status-amber dot-pulse", badge: "bg-status-amber-bg text-status-amber border-status-amber/30" };
     case "running":
-      return {
-        label: "Running",
-        dot: "bg-status-blue dot-pulse",
-        badge: "bg-status-blue-bg text-status-blue border-status-blue/30",
-      };
+      return { label: "Running", dot: "bg-status-blue dot-pulse", badge: "bg-status-blue-bg text-status-blue border-status-blue/30" };
     default:
-      return {
-        label: "Pending",
-        dot: "bg-fg-dim",
-        badge: "bg-elevated text-fg-muted border-line-strong",
-      };
+      return { label: "Pending", dot: "bg-fg-dim", badge: "bg-elevated text-fg-muted border-line-strong" };
   }
 }
 

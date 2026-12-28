@@ -1,0 +1,47 @@
+# SaveState Local Full-Stack Development (PostgreSQL + Backend + Dashboard)
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: savestate
+      POSTGRES_PASSWORD: savestate_dev_password
+      POSTGRES_DB: savestate
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/migrations/001_initial_v3.sql:/docker-entrypoint-initdb.d/001_initial_v3.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U savestate -d savestate"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://savestate:savestate_dev_password@postgres:5432/savestate
+      SAVESTATE_REQUIRE_AUTH: "false"
+      SAVESTATE_AUTH_SECRET: change-me-in-production-use-long-random-secret
+      SAVESTATE_CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dashboard:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./dashboard:/app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:8000
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:

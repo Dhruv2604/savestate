@@ -31,8 +31,16 @@ def get_db_path() -> Path:
     return Path(custom) if custom else DEFAULT_DB_PATH
 
 
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now().isoformat()
+
+
+def current_month_bucket() -> str:
+    return utc_now().strftime("%Y-%m")
 
 
 def hash_api_key(plaintext: str) -> str:
@@ -84,7 +92,6 @@ class _PGConnectionWrapper:
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> _PGCursorWrapper:
         pg_sql = sql.replace("?", "%s")
-        # Translate SQLite INSERT OR IGNORE safely when used in seed
         if pg_sql.lstrip().upper().startswith("INSERT OR IGNORE INTO"):
             pg_sql = pg_sql.replace("INSERT OR IGNORE INTO", "INSERT INTO", 1) + " ON CONFLICT DO NOTHING"
         cur = self._conn.cursor()
@@ -127,7 +134,7 @@ def connect() -> Iterator[Any]:
 
     path = get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10.0)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -147,32 +154,89 @@ def _ensure_sqlite_column(conn: sqlite3.Connection, table: str, column: str, ddl
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
+def run_postgres_migrations() -> list[str]:
+    mig_dir = Path(__file__).resolve().parent.parent / "migrations"
+    applied: list[str] = []
+    with connect() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+        )
+        done = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations").fetchall()}
+        for sql_file in sorted(mig_dir.glob("*.sql")):
+            if sql_file.name in done:
+                continue
+            conn.executescript(sql_file.read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (sql_file.name,))
+            applied.append(sql_file.name)
+    return applied
+
+
 def init_db() -> None:
     if is_postgres():
-        schema_path = Path(__file__).resolve().parent.parent / "schema.sql"
-        ddl = schema_path.read_text(encoding="utf-8")
-        with connect() as conn:
-            conn.executescript(ddl)
+        run_postgres_migrations()
         return
 
     with connect() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS organizations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                slug TEXT UNIQUE,
+                plan_id TEXT NOT NULL DEFAULT 'free',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS org_memberships (
+                id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(org_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                name TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(tenant_id, slug)
+            );
+
             CREATE TABLE IF NOT EXISTS api_keys (
                 id TEXT PRIMARY KEY,
                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                project_id TEXT,
                 name TEXT NOT NULL,
                 key_prefix TEXT NOT NULL,
                 key_hash TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL,
                 last_used_at TEXT,
+                rotated_from_id TEXT,
                 revoked INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS workflows (
                 id TEXT PRIMARY KEY,
                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                project_id TEXT,
                 name TEXT NOT NULL,
+                workflow_version TEXT NOT NULL DEFAULT 'v1',
                 status TEXT NOT NULL,
                 trigger_source TEXT NOT NULL DEFAULT 'python_sdk',
                 started_at TEXT NOT NULL,
@@ -204,6 +268,8 @@ def init_db() -> None:
                 next_retry_at TEXT,
                 retry_schedule_json TEXT NOT NULL DEFAULT '[]',
                 idempotency_key TEXT NOT NULL,
+                lease_owner TEXT,
+                lease_expires_at TEXT,
                 started_at TEXT,
                 finished_at TEXT,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -226,9 +292,30 @@ def init_db() -> None:
                 payload_json TEXT NOT NULL DEFAULT '{}',
                 run_after TEXT NOT NULL,
                 worker_id TEXT,
+                lease_expires_at TEXT,
                 claimed_at TEXT,
                 finished_at TEXT,
                 error_message TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workers (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                hostname TEXT,
+                workflow_names_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'online',
+                last_heartbeat_at TEXT NOT NULL,
+                started_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS execution_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+                step_name TEXT,
+                level TEXT NOT NULL DEFAULT 'info',
+                message TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
 
@@ -256,24 +343,109 @@ def init_db() -> None:
                 response_excerpt TEXT,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                actor_id TEXT,
+                actor_email TEXT,
+                action TEXT NOT NULL,
+                resource TEXT,
+                detail_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                month_bucket TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                bytes_stored INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             """
         )
-        # Forward-compatible migration for existing local SQLite databases
-        for tbl in ("api_keys", "workflows", "webhooks", "alert_logs"):
-            _ensure_sqlite_column(conn, tbl, "tenant_id", "TEXT NOT NULL DEFAULT 'default'")
+        # Forward-compatible column migrations for existing SQLite databases
+        for tbl, col, ddl in (
+            ("api_keys", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("api_keys", "project_id", "TEXT"),
+            ("api_keys", "rotated_from_id", "TEXT"),
+            ("workflows", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("workflows", "project_id", "TEXT"),
+            ("workflows", "workflow_version", "TEXT NOT NULL DEFAULT 'v1'"),
+            ("steps", "lease_owner", "TEXT"),
+            ("steps", "lease_expires_at", "TEXT"),
+            ("replay_jobs", "lease_expires_at", "TEXT"),
+            ("webhooks", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("alert_logs", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+        ):
+            _ensure_sqlite_column(conn, tbl, col, ddl)
+
+        # Ensure default org & project exist
+        now = utc_now_iso()
+        conn.execute(
+            "INSERT OR IGNORE INTO organizations (id, name, slug, plan_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("default", "Default Workspace", "default", "pro", now),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO projects (id, tenant_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("proj_default", "default", "Production", "production", now),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            ("001_initial_v3.sql", now),
+        )
+
+
+def record_audit(
+    tenant_id: str,
+    action: str,
+    *,
+    resource: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    detail: Optional[dict[str, Any]] = None,
+) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (id, tenant_id, actor_id, actor_email, action, resource, detail_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"aud_{secrets.token_hex(5)}",
+                tenant_id,
+                actor_id,
+                actor_email,
+                action,
+                resource,
+                json_dumps(detail or {}),
+                utc_now_iso(),
+            ),
+        )
+
+
+def record_usage(tenant_id: str, event_type: str, quantity: int = 1, bytes_stored: int = 0) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO usage_events (tenant_id, month_bucket, event_type, quantity, bytes_stored, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (tenant_id, current_month_bucket(), event_type, max(0, quantity), max(0, bytes_stored), utc_now_iso()),
+        )
 
 
 def claim_replay_job(
     tenant_id: str,
     worker_id: str,
     workflow_names: Optional[list[str]] = None,
+    lease_seconds: float = 120.0,
 ) -> Optional[dict[str, Any]]:
-    """
-    Atomically claim the next due job from `replay_jobs`.
-    - PostgreSQL: uses true `FOR UPDATE SKIP LOCKED` for multi-worker concurrency safety.
-    - SQLite: uses `BEGIN IMMEDIATE` + conditional `UPDATE ... WHERE status='queued'`.
-    """
-    now = utc_now_iso()
+    now_dt = utc_now()
+    now = now_dt.isoformat()
+    lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
     if is_postgres():
         with connect() as conn:
             filter_sql = ""
@@ -281,7 +453,7 @@ def claim_replay_job(
             if workflow_names:
                 filter_sql = " AND workflow_name = ANY(%s)"
                 params.append(workflow_names)
-            params.append(worker_id)
+            params.extend([worker_id, lease_exp])
             sql = f"""
                 WITH next_job AS (
                     SELECT id FROM replay_jobs
@@ -291,7 +463,7 @@ def claim_replay_job(
                     FOR UPDATE SKIP LOCKED
                 )
                 UPDATE replay_jobs
-                SET status = 'claimed', worker_id = %s, claimed_at = NOW()
+                SET status = 'claimed', worker_id = %s, claimed_at = NOW(), lease_expires_at = %s
                 FROM next_job
                 WHERE replay_jobs.id = next_job.id
                 RETURNING replay_jobs.*;
@@ -314,13 +486,40 @@ def claim_replay_job(
         if row is None:
             return None
         cur = conn.execute(
-            "UPDATE replay_jobs SET status = 'claimed', worker_id = ?, claimed_at = ? WHERE id = ? AND status = 'queued'",
-            (worker_id, now, row["id"]),
+            """
+            UPDATE replay_jobs
+            SET status = 'claimed', worker_id = ?, claimed_at = ?, lease_expires_at = ?
+            WHERE id = ? AND status = 'queued'
+            """,
+            (worker_id, now, lease_exp, row["id"]),
         )
         if cur.rowcount == 0:
             return None
         updated = conn.execute("SELECT * FROM replay_jobs WHERE id = ?", (row["id"],)).fetchone()
         return serialize_job(updated) if updated else None
+
+
+def reclaim_expired_leases(tenant_id: str) -> dict[str, int]:
+    now = utc_now_iso()
+    with connect() as conn:
+        j_cur = conn.execute(
+            """
+            UPDATE replay_jobs
+            SET status = 'queued', worker_id = NULL, claimed_at = NULL, lease_expires_at = NULL
+            WHERE tenant_id = ? AND status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+            """,
+            (tenant_id, now),
+        )
+        s_cur = conn.execute(
+            """
+            UPDATE steps
+            SET status = 'retrying', lease_owner = NULL, lease_expires_at = NULL
+            WHERE workflow_id IN (SELECT id FROM workflows WHERE tenant_id = ?)
+              AND status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+            """,
+            (tenant_id, now),
+        )
+        return {"jobs_reclaimed": int(j_cur.rowcount or 0), "steps_reclaimed": int(s_cur.rowcount or 0)}
 
 
 def serialize_job(row: Any) -> dict[str, Any]:
@@ -335,6 +534,7 @@ def serialize_job(row: Any) -> dict[str, Any]:
         "payload": json_loads(row["payload_json"], {}),
         "run_after": str(row["run_after"]) if row["run_after"] else None,
         "worker_id": row["worker_id"],
+        "lease_expires_at": str(row["lease_expires_at"]) if "lease_expires_at" in row.keys() and row["lease_expires_at"] else None,
         "claimed_at": str(row["claimed_at"]) if row["claimed_at"] else None,
         "finished_at": str(row["finished_at"]) if row["finished_at"] else None,
         "error_message": row["error_message"],
@@ -343,6 +543,7 @@ def serialize_job(row: Any) -> dict[str, Any]:
 
 
 def serialize_step(row: Any) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "workflow_id": row["workflow_id"],
@@ -362,6 +563,8 @@ def serialize_step(row: Any) -> dict[str, Any]:
         "next_retry_at": str(row["next_retry_at"]) if row["next_retry_at"] else None,
         "retry_schedule": json_loads(row["retry_schedule_json"], []),
         "idempotency_key": row["idempotency_key"],
+        "lease_owner": row["lease_owner"] if "lease_owner" in keys else None,
+        "lease_expires_at": str(row["lease_expires_at"]) if "lease_expires_at" in keys and row["lease_expires_at"] else None,
         "started_at": str(row["started_at"]) if row["started_at"] else None,
         "finished_at": str(row["finished_at"]) if row["finished_at"] else None,
         "duration_ms": row["duration_ms"],
@@ -373,10 +576,13 @@ def serialize_step(row: Any) -> dict[str, Any]:
 
 
 def serialize_workflow(row: Any, steps: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    keys = row.keys()
     item: dict[str, Any] = {
         "id": row["id"],
-        "tenant_id": row["tenant_id"] if "tenant_id" in row.keys() else "default",
+        "tenant_id": row["tenant_id"] if "tenant_id" in keys else "default",
+        "project_id": row["project_id"] if "project_id" in keys else "proj_default",
         "name": row["name"],
+        "workflow_version": row["workflow_version"] if "workflow_version" in keys else "v1",
         "status": row["status"],
         "trigger_source": row["trigger_source"],
         "started_at": str(row["started_at"]) if row["started_at"] else None,

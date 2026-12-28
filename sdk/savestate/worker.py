@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 import signal
+import socket
 import threading
-import time
 from typing import Any, Callable, Optional
 
 from .client import SavestateClient
@@ -16,26 +16,31 @@ WorkflowHandler = Callable[..., Any]
 
 class SavestateWorker:
     """
-    Production durable worker that polls Savestate's job queue (backed by
-    PostgreSQL FOR UPDATE SKIP LOCKED or SQLite atomic claims) and executes
-    actual customer Python workflow functions for queued replays and retries.
+    Durable worker that runs on the CUSTOMER's infrastructure.
 
-    Even if an earlier process crashed during a 30s/2m backoff wait, any healthy
-    SavestateWorker claims the due job and resumes from the saved checkpoints.
+    It registers Python workflow callables, sends heartbeats to SaveState,
+    reclaims expired leases from crashed workers, atomically claims queued
+    retry/replay jobs (via PostgreSQL SKIP LOCKED or SQLite transactions),
+    and executes the customer's actual Python functions using saved checkpoints.
     """
 
     def __init__(
         self,
         client: SavestateClient,
         *,
-        worker_id: str = "worker-default",
+        worker_id: Optional[str] = None,
         poll_interval_seconds: float = 2.0,
+        heartbeat_interval_seconds: float = 15.0,
+        lease_seconds: float = 120.0,
     ) -> None:
         self.client = client
-        self.worker_id = worker_id
+        self.worker_id = worker_id or f"worker-{socket.gethostname()}"
         self.poll_interval_seconds = poll_interval_seconds
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        self.lease_seconds = lease_seconds
         self._handlers: dict[str, WorkflowHandler] = {}
         self._stop_event = threading.Event()
+        self._hb_thread: Optional[threading.Thread] = None
 
     def register(self, workflow_name: str, fn: Optional[WorkflowHandler] = None) -> Any:
         """Register a workflow callable by name (works as decorator or direct call)."""
@@ -52,14 +57,31 @@ class SavestateWorker:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.client.backend.heartbeat_worker(self.worker_id)
+                self.client.backend.reclaim_expired_leases()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Worker heartbeat failed: %s", exc)
+            self._stop_event.wait(self.heartbeat_interval_seconds)
+
     def run_once(self) -> bool:
-        """Claim and execute at most one due durable job. Returns True if a job ran."""
+        """Reclaim expired leases, claim at most one due durable job, and execute it."""
         if not self._handlers:
             return False
+
+        self.client.backend.register_worker(
+            self.worker_id,
+            list(self._handlers.keys()),
+            hostname=socket.gethostname(),
+        )
+        self.client.backend.reclaim_expired_leases()
 
         job = self.client.backend.claim_job(
             worker_id=self.worker_id,
             workflow_names=list(self._handlers.keys()),
+            lease_seconds=self.lease_seconds,
         )
         if not job:
             return False
@@ -70,6 +92,7 @@ class SavestateWorker:
         payload = job.get("payload") or {}
         args = payload.get("args", [])
         kwargs = payload.get("kwargs", {})
+        version = payload.get("version", "v1")
 
         handler = self._handlers.get(wf_name)
         if handler is None:
@@ -82,19 +105,30 @@ class SavestateWorker:
 
         logger.info("Worker %s claimed job %s (%s / %s)", self.worker_id, job_id, wf_name, wf_id)
         try:
-            with self.client.run(wf_name, run_id=wf_id, metadata=payload.get("metadata")):
+            with self.client.run(
+                wf_name,
+                run_id=wf_id,
+                metadata=payload.get("metadata"),
+                version=version,
+                lease_owner=self.worker_id,
+            ):
                 handler(*args, **kwargs)
             self.client.backend.complete_job(job_id=job_id, status="completed")
             return True
         except StepExhaustedError as exc:
-            self.client.backend.complete_job(job_id=job_id, status="failed", error_message=str(exc))
+            status = "completed" if exc.scheduled_retry else "failed"
+            self.client.backend.complete_job(
+                job_id=job_id,
+                status=status,
+                error_message=None if exc.scheduled_retry else str(exc),
+            )
             return True
         except BaseException as exc:  # noqa: BLE001
             self.client.backend.complete_job(job_id=job_id, status="failed", error_message=str(exc))
             return True
 
     def run_forever(self, max_iterations: Optional[int] = None) -> None:
-        """Start the durable polling loop until stopped."""
+        """Start the durable polling & heartbeat loops with graceful SIGINT/SIGTERM handling."""
         def _handle_sig(_signum: int, _frame: Any) -> None:
             self.stop()
 
@@ -102,11 +136,22 @@ class SavestateWorker:
             signal.signal(signal.SIGINT, _handle_sig)
             signal.signal(signal.SIGTERM, _handle_sig)
 
+        self.client.backend.register_worker(
+            self.worker_id,
+            list(self._handlers.keys()),
+            hostname=socket.gethostname(),
+        )
+        self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._hb_thread.start()
+
         iterations = 0
-        while not self._stop_event.is_set():
-            ran = self.run_once()
-            iterations += 1
-            if max_iterations is not None and iterations >= max_iterations:
-                break
-            if not ran:
-                self._stop_event.wait(self.poll_interval_seconds)
+        try:
+            while not self._stop_event.is_set():
+                ran = self.run_once()
+                iterations += 1
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
+                if not ran:
+                    self._stop_event.wait(self.poll_interval_seconds)
+        finally:
+            self.stop()

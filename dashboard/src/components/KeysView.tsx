@@ -1,15 +1,16 @@
 import { useState } from "react";
-import { Check, Copy, Plus, ShieldOff } from "lucide-react";
+import { Check, Copy, Plus, RefreshCw, ShieldOff } from "lucide-react";
 import type { ApiKeyItem } from "../types";
 import { formatRelative } from "../utils";
 
 interface KeysViewProps {
   apiKeys: ApiKeyItem[];
   onCreate: (name: string) => Promise<ApiKeyItem>;
+  onRotate: (id: string) => Promise<ApiKeyItem>;
   onRevoke: (id: string) => Promise<void>;
 }
 
-export function KeysView({ apiKeys, onCreate, onRevoke }: KeysViewProps) {
+export function KeysView({ apiKeys, onCreate, onRotate, onRevoke }: KeysViewProps) {
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
   const [newlyCreated, setNewlyCreated] = useState<ApiKeyItem | null>(null);
@@ -129,15 +130,28 @@ export function KeysView({ apiKeys, onCreate, onRevoke }: KeysViewProps) {
                   <td className="py-2.5 px-4 text-[12px] text-fg-muted tabular-nums">
                     {formatRelative(k.created_at)}
                   </td>
-                  <td className="py-2.5 px-4 text-right">
+                  <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
                     {!k.revoked && (
-                      <button
-                        type="button"
-                        onClick={() => onRevoke(k.id)}
-                        className="h-7 px-2.5 rounded-[4px] inline-flex items-center gap-1 text-[11px] font-medium btn-ghost hover:text-status-red hover:border-status-red/40"
-                      >
-                        <ShieldOff className="w-3 h-3" /> Revoke
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const rotated = await onRotate(k.id);
+                            setNewlyCreated(rotated);
+                          }}
+                          className="h-7 px-2.5 rounded-[4px] inline-flex items-center gap-1 text-[11px] font-medium btn-ghost"
+                          title="Revoke old key and mint replacement"
+                        >
+                          <RefreshCw className="w-3 h-3" /> Rotate
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRevoke(k.id)}
+                          className="h-7 px-2.5 rounded-[4px] inline-flex items-center gap-1 text-[11px] font-medium btn-ghost hover:text-status-red hover:border-status-red/40"
+                        >
+                          <ShieldOff className="w-3 h-3" /> Revoke
+                        </button>
+                      </>
                     )}
                   </td>
                 </tr>

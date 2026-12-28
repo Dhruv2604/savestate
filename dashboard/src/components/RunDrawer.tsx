@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Ban,
   Check,
   ChevronDown,
   Copy,
   Database,
+  Pause,
   Play,
   RotateCcw,
   Trash2,
@@ -12,7 +14,8 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import type { StepRecord, WorkflowRun } from "../types";
+import { api } from "../api";
+import type { ExecutionLogItem, StepRecord, WorkflowRun } from "../types";
 import {
   formatMs,
   formatRelative,
@@ -27,16 +30,14 @@ import { WaterfallTimeline } from "./WaterfallTimeline";
 interface RunDrawerProps {
   run: WorkflowRun;
   onClose: () => void;
-  onReplay: (
-    runId: string,
-    fromStep: string,
-    outcome: "succeed" | "fail_502" | "fail_400"
-  ) => Promise<void>;
+  onReplay: (runId: string, fromStep: string, outcome: "succeed" | "fail_502" | "fail_400") => Promise<void>;
+  onPause: (runId: string) => Promise<void>;
+  onCancel: (runId: string) => Promise<void>;
   onDelete: (runId: string) => Promise<void>;
   replaying: boolean;
 }
 
-type InspectorTab = "payload" | "trace" | "meta";
+type InspectorTab = "payload" | "trace" | "logs" | "meta";
 
 function CopyBtn({ text, label = "Copy" }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
@@ -57,10 +58,11 @@ function CopyBtn({ text, label = "Copy" }: { text: string; label?: string }) {
   );
 }
 
-export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDrawerProps) {
+export function RunDrawer({ run, onClose, onReplay, onPause, onCancel, onDelete, replaying }: RunDrawerProps) {
   const [selectedStepName, setSelectedStepName] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("payload");
   const [replayOutcome, setReplayOutcome] = useState<"succeed" | "fail_502" | "fail_400">("succeed");
+  const [logs, setLogs] = useState<ExecutionLogItem[]>([]);
 
   useEffect(() => {
     const target =
@@ -68,12 +70,14 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
       run.steps.find((s) => s.step_name === run.resumed_from_step) ||
       run.steps[0];
     setSelectedStepName(target?.step_name ?? null);
-    if (target?.error_trace) {
-      setInspectorTab("trace");
-    } else {
-      setInspectorTab("payload");
-    }
+    setInspectorTab(target?.error_trace ? "trace" : "payload");
   }, [run.id, run.steps.length]);
+
+  useEffect(() => {
+    if (inspectorTab === "logs") {
+      api.getRunLogs(run.id).then((d) => setLogs(d.logs)).catch(() => setLogs([]));
+    }
+  }, [inspectorTab, run.id]);
 
   const selectedStep: StepRecord | undefined =
     run.steps.find((s) => s.step_name === selectedStepName) || run.steps[0];
@@ -85,12 +89,12 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
 
   return (
     <aside
-      aria-label="Run detail drawer"
-      className="animate-drawer-in fixed inset-y-0 right-0 z-40 w-full max-w-[740px] bg-panel border-l border-line-strong flex flex-col"
+      aria-label="Execution detail drawer"
+      className="animate-drawer-in fixed inset-y-0 right-0 z-40 w-full max-w-[760px] bg-panel border-l border-line-strong flex flex-col"
     >
-      {/* Top Drawer Bar */}
+      {/* Top Bar */}
       <div className="px-5 py-3.5 border-b border-line flex items-center justify-between gap-3 bg-sidebar/80">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <span
             className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap ${status.badge}`}
           >
@@ -98,17 +102,40 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
             {status.label}
           </span>
           <span className="font-mono text-[12px] text-fg-muted truncate">{run.id}</span>
+          <span className="text-[10px] font-mono text-fg-secondary px-1.5 py-0.5 rounded border border-line bg-elevated">
+            {run.workflow_version || "v1"}
+          </span>
           <span className="hidden sm:inline text-[11px] text-fg-dim px-1.5 py-0.5 rounded border border-line bg-elevated">
             {run.trigger_source}
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
+          {run.status !== "cancelled" && run.status !== "completed" && (
+            <>
+              <button
+                type="button"
+                onClick={() => onPause(run.id)}
+                className="h-7 px-2 inline-flex items-center gap-1 rounded-[4px] text-[11px] btn-ghost"
+                title="Pause execution"
+              >
+                <Pause className="w-3 h-3" /> Pause
+              </button>
+              <button
+                type="button"
+                onClick={() => onCancel(run.id)}
+                className="h-7 px-2 inline-flex items-center gap-1 rounded-[4px] text-[11px] btn-ghost hover:text-status-red"
+                title="Cancel execution"
+              >
+                <Ban className="w-3 h-3" /> Cancel
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => onDelete(run.id)}
             className="h-7 w-7 inline-flex items-center justify-center rounded-[4px] text-fg-muted hover:text-status-red hover:bg-status-red-bg transition-colors"
-            title="Delete run"
+            title="Delete execution"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -123,9 +150,8 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
         </div>
       </div>
 
-      {/* Scrollable Body */}
+      {/* Body */}
       <div className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
-        {/* Title + Replay Action Strip */}
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-[18px] font-semibold tracking-tight text-fg">{run.name}</h2>
@@ -135,12 +161,6 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               <span>Started {formatRelative(run.started_at)}</span>
               <span className="text-fg-dim">·</span>
               <span>Replays: {run.replay_count}</span>
-              {typeof run.metadata?.customer_email === "string" && (
-                <>
-                  <span className="text-fg-dim">·</span>
-                  <span className="text-fg-secondary">{run.metadata.customer_email}</span>
-                </>
-              )}
             </div>
           </div>
 
@@ -149,8 +169,7 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               <select
                 value={replayOutcome}
                 onChange={(e) => setReplayOutcome(e.target.value as "succeed" | "fail_502" | "fail_400")}
-                className="h-8 pl-2.5 pr-7 appearance-none rounded-[5px] bg-[#15171A] border border-[#2C3037] text-[12px] text-[#B4B8BF] focus:outline-none focus:border-[#727883]"
-                title="Replay outcome mode"
+                className="h-8 pl-2.5 pr-7 rounded-[5px] bg-[#15171A] border border-[#2C3037] text-[12px] text-[#B4B8BF] focus:outline-none focus:border-[#727883]"
               >
                 <option value="succeed">Recover OK</option>
                 <option value="fail_502">Simulate 502</option>
@@ -167,21 +186,16 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
                 className="h-8 px-3 rounded-[5px] inline-flex items-center gap-1.5 text-[12px] font-medium btn-replay whitespace-nowrap"
               >
                 <RotateCcw className={`w-3.5 h-3.5 ${replaying ? "animate-spin" : ""}`} />
-              {replaying
-                  ? "Replaying..."
+                {replaying
+                  ? "Working..."
                   : run.trigger_source === "live_simulator"
-                  ? run.status === "failed"
-                    ? `Simulate Replay (Step ${actionableStep.step_index + 1})`
-                    : "Simulate Replay"
-                  : run.status === "failed"
-                  ? `Replay from Step ${actionableStep.step_index + 1}`
-                  : "Replay Run"}
+                  ? `Simulate Replay (Step ${actionableStep.step_index + 1})`
+                  : `Queue Replay (Step ${actionableStep.step_index + 1})`}
               </button>
             )}
           </div>
         </div>
 
-        {/* Quiet ROI Savings Summary (when resumed/cached) */}
         {(run.saved_cost_usd > 0 || run.saved_llm_calls > 0 || run.resumed_from_step) && (
           <div className="px-3.5 py-2.5 rounded-md border border-status-blue/25 bg-status-blue-bg/60 flex flex-wrap items-center justify-between gap-2 text-[12px]">
             <span className="text-fg-secondary">
@@ -191,7 +205,7 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               <span className="text-fg font-medium tabular-nums">
                 {run.saved_llm_calls} LLM {run.saved_llm_calls === 1 ? "call" : "calls"}
               </span>
-              {" · saved "}
+              {" · est. saved "}
               <span className="text-status-green font-medium tabular-nums">
                 {formatUsd(run.saved_cost_usd)}
               </span>
@@ -205,7 +219,6 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
           </div>
         )}
 
-        {/* Inngest-style Horizontal Execution Waterfall */}
         <WaterfallTimeline
           steps={run.steps}
           resumedFromStep={run.resumed_from_step}
@@ -218,16 +231,12 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
           }}
         />
 
-        {/* Selected Step Detail Console */}
         {selectedStep && (
           <div className="border border-line bg-bg rounded-md overflow-hidden">
-            {/* Step Console Header */}
             <div className="px-4 py-3 border-b border-line bg-panel flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className={`w-2 h-2 rounded-full shrink-0 ${stepMeta(selectedStep.status).dot}`} />
-                <span className="font-mono text-[11px] text-fg-dim">
-                  0{selectedStep.step_index + 1}
-                </span>
+                <span className="font-mono text-[11px] text-fg-dim">0{selectedStep.step_index + 1}</span>
                 <span className="font-mono text-[13px] font-semibold text-fg truncate">
                   {selectedStep.step_name}
                 </span>
@@ -240,7 +249,7 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
                 </span>
                 {selectedStep.is_llm_step && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-line-strong bg-elevated text-[10px] font-mono text-fg-muted">
-                    <Zap className="w-2.5 h-2.5" /> {formatUsd(selectedStep.estimated_cost_usd)}
+                    <Zap className="w-2.5 h-2.5" /> est. {formatUsd(selectedStep.estimated_cost_usd)}
                   </span>
                 )}
               </div>
@@ -255,13 +264,13 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               </button>
             </div>
 
-            {/* Tabs */}
             <div className="px-4 pt-2 border-b border-line bg-panel/60 flex items-center gap-5 text-[12px]">
               {(
                 [
                   { id: "payload", label: "Payload JSON" },
                   { id: "trace", label: selectedStep.error_trace ? "Error Trace" : "Retry Policy" },
-                  { id: "meta", label: "Idempotency & Meta" },
+                  { id: "logs", label: "Logs" },
+                  { id: "meta", label: "Idempotency & Leases" },
                 ] as const
               ).map((t) => (
                 <button
@@ -282,13 +291,12 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
               ))}
             </div>
 
-            {/* Tab Content */}
             <div className="p-4">
               {inspectorTab === "payload" && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <JsonPane title="Input" data={selectedStep.input} />
+                  <JsonPane title="Input (redacted)" data={selectedStep.input} />
                   <JsonPane
-                    title={selectedStep.status === "cached" ? "Cached Output (reused)" : "Output"}
+                    title={selectedStep.status === "cached" ? "Cached Output (reused)" : "Output (redacted)"}
                     data={selectedStep.output}
                     highlight={selectedStep.status === "cached" || selectedStep.status === "succeeded"}
                   />
@@ -297,7 +305,6 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
 
               {inspectorTab === "trace" && (
                 <div className="space-y-3">
-                  {/* Retry Backoff Timeline */}
                   <div className="p-3 rounded-md border border-line bg-panel">
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 text-[11px]">
                       <span className="font-medium text-fg-secondary">Exponential Backoff Schedule</span>
@@ -305,7 +312,7 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
                         {selectedStep.is_permanent_error
                           ? "Permanent error — halted immediately"
                           : selectedStep.status === "retrying"
-                          ? "Waiting for next retry window"
+                          ? "Retry scheduled durably"
                           : selectedStep.retry_schedule.length
                           ? `${selectedStep.retry_schedule.length} retry attempt(s) scheduled`
                           : "Default policy: 5s → 30s → 120s"}
@@ -359,6 +366,33 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
                 </div>
               )}
 
+              {inspectorTab === "logs" && (
+                <div className="rounded-md border border-line bg-[#0A0B0C] divide-y divide-line/60 max-h-64 overflow-y-auto font-mono text-[11.5px]">
+                  {logs.map((l) => (
+                    <div key={l.id} className="px-3 py-2 flex items-start gap-3">
+                      <span
+                        className={`uppercase text-[9px] px-1.5 py-0.5 rounded shrink-0 ${
+                          l.level === "error"
+                            ? "bg-status-red-bg text-status-red"
+                            : l.level === "warning"
+                            ? "bg-status-amber-bg text-status-amber"
+                            : "bg-elevated text-fg-muted"
+                        }`}
+                      >
+                        {l.level}
+                      </span>
+                      <span className="text-fg-secondary flex-1">{l.message}</span>
+                      <span className="text-fg-dim text-[10px] shrink-0">{formatRelative(l.created_at)}</span>
+                    </div>
+                  ))}
+                  {!logs.length && (
+                    <div className="p-6 text-center font-sans text-[12px] text-fg-muted">
+                      No structured execution logs recorded yet for this run.
+                    </div>
+                  )}
+                </div>
+              )}
+
               {inspectorTab === "meta" && (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -368,23 +402,16 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
                       copyable
                       icon={<Database className="w-3 h-3" />}
                     />
+                    <MetaItem label="Workflow Version" value={run.workflow_version || "v1"} />
                     <MetaItem label="Cache Hits (Saved)" value={`${selectedStep.cache_hits}×`} />
-                    <MetaItem
-                      label="LLM Tokens"
-                      value={selectedStep.llm_tokens ? selectedStep.llm_tokens.toLocaleString() : "0"}
-                    />
-                    <MetaItem label="Estimated Step Cost" value={formatUsd(selectedStep.estimated_cost_usd)} />
-                    <MetaItem
-                      label="Attempts Used"
-                      value={`${selectedStep.attempt_count} / ${selectedStep.max_retries + 1}`}
-                    />
+                    <MetaItem label="Active Lease Owner" value={selectedStep.lease_owner || "none"} />
+                    <MetaItem label="Attempts Used" value={`${selectedStep.attempt_count} / ${selectedStep.max_retries + 1}`} />
                     <MetaItem label="Duration" value={formatMs(selectedStep.duration_ms)} />
                   </div>
                   <div className="px-3 py-2 rounded-md border border-status-amber/25 bg-status-amber-bg text-[11px] text-fg-secondary leading-relaxed">
                     <strong className="text-status-amber font-medium">Execution semantics:</strong>{" "}
-                    Steps are checkpointed <em>at-least-once</em>. If your process crashes after calling Stripe or sending an email but before saving the checkpoint, Savestate re-invokes the step with the same{" "}
-                    <code className="font-mono text-fg">idempotency_key</code>. Forward{" "}
-                    <code className="font-mono text-fg">current_idempotency_key()</code> to external APIs for end-to-end deduplication.
+                    Steps are checkpointed <em>at-least-once</em>. Forward{" "}
+                    <code className="font-mono text-fg">current_idempotency_key()</code> to Stripe, email, or SQL constraints for end-to-end deduplication on crash-before-save.
                   </div>
                 </div>
               )}
@@ -396,22 +423,10 @@ export function RunDrawer({ run, onClose, onReplay, onDelete, replaying }: RunDr
   );
 }
 
-function JsonPane({
-  title,
-  data,
-  highlight,
-}: {
-  title: string;
-  data: unknown;
-  highlight?: boolean;
-}) {
+function JsonPane({ title, data, highlight }: { title: string; data: unknown; highlight?: boolean }) {
   const formatted = prettyJson(data);
   return (
-    <div
-      className={`rounded-md border overflow-hidden ${
-        highlight ? "border-status-green/25" : "border-line"
-      }`}
-    >
+    <div className={`rounded-md border overflow-hidden ${highlight ? "border-status-green/25" : "border-line"}`}>
       <div className="px-3 py-1.5 bg-panel border-b border-line flex items-center justify-between">
         <span className="text-[11px] font-medium text-fg-muted">{title}</span>
         <CopyBtn text={formatted} />
@@ -423,17 +438,7 @@ function JsonPane({
   );
 }
 
-function MetaItem({
-  label,
-  value,
-  copyable,
-  icon,
-}: {
-  label: string;
-  value: string;
-  copyable?: boolean;
-  icon?: React.ReactNode;
-}) {
+function MetaItem({ label, value, copyable, icon }: { label: string; value: string; copyable?: boolean; icon?: React.ReactNode }) {
   return (
     <div className="p-3 rounded-md border border-line bg-panel">
       <div className="flex items-center justify-between gap-2 mb-1">
