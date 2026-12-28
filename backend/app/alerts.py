@@ -202,7 +202,7 @@ def dispatch_alerts(
                     step_name,
                     event_type,
                     status_code,
-                    1 if delivered else 0,
+                    bool(delivered),
                     db.json_dumps(payload),
                     excerpt,
                     now,

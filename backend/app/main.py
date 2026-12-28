@@ -920,7 +920,7 @@ def step_checkpoint(
                     (
                         run_id, payload.step_index, step_name, safe_input,
                         payload.max_retries, idem, payload.lease_owner or "sdk", lease_exp,
-                        now, payload.estimated_cost_usd, payload.llm_tokens, 1 if payload.is_llm_step else 0,
+                        now, payload.estimated_cost_usd, payload.llm_tokens, bool(payload.is_llm_step),
                     ),
                 )
                 return {"attempt_count": 1}
@@ -986,7 +986,7 @@ def step_checkpoint(
                 """,
                 (
                     step_status, payload.error_message, payload.error_type, payload.error_trace,
-                    1 if payload.is_permanent_error else 0, payload.next_retry_at,
+                    bool(payload.is_permanent_error), payload.next_retry_at,
                     db.json_dumps(payload.retry_schedule), payload.duration_ms,
                     None if payload.will_retry else now, run_id, step_name,
                 ),
@@ -1263,7 +1263,7 @@ def replay_run(
                         err_msg = "Invalid API key (HTTP 400)" if is_perm else "Stripe API Timeout (502)"
                         conn.execute(
                             "UPDATE steps SET status = 'failed', attempt_count = ?, error_message = ?, error_type = ?, is_permanent_error = ?, retry_schedule_json = ?, duration_ms = 1420, finished_at = ? WHERE id = ?",
-                            (attempts, err_msg, "PermanentError" if is_perm else "TransientError", 1 if is_perm else 0, db.json_dumps([] if is_perm else [5.0, 30.0, 120.0]), now, s["id"]),
+                            (attempts, err_msg, "PermanentError" if is_perm else "TransientError", bool(is_perm), db.json_dumps([] if is_perm else [5.0, 30.0, 120.0]), now, s["id"]),
                         )
                         total_duration += 1420
                         should_alert = True
@@ -1506,7 +1506,7 @@ def update_webhook(
         row = conn.execute("SELECT * FROM webhooks WHERE id = ? AND tenant_id = ?", (webhook_id, ctx.tenant_id)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Webhook not found")
-        conn.execute("UPDATE webhooks SET enabled = ?, url = ?, name = ? WHERE id = ? AND tenant_id = ?", (row["enabled"] if payload.enabled is None else (1 if payload.enabled else 0), row["url"] if payload.url is None else payload.url.strip(), row["name"] if payload.name is None else payload.name.strip(), webhook_id, ctx.tenant_id))
+        conn.execute("UPDATE webhooks SET enabled = ?, url = ?, name = ? WHERE id = ? AND tenant_id = ?", (bool(row["enabled"]) if payload.enabled is None else bool(payload.enabled), row["url"] if payload.url is None else payload.url.strip(), row["name"] if payload.name is None else payload.name.strip(), webhook_id, ctx.tenant_id))
         updated = conn.execute("SELECT * FROM webhooks WHERE id = ?", (webhook_id,)).fetchone()
         return {"id": updated["id"], "name": updated["name"], "provider": updated["provider"], "url": updated["url"], "events": db.json_loads(updated["events_json"], []), "enabled": bool(updated["enabled"]), "created_at": str(updated["created_at"])}
 
