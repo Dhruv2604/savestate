@@ -253,6 +253,17 @@ def test_v3_auth_rbac_projects_rotation_redaction_and_quotas(tmp_path: Path, mon
         monkeypatch.setenv("SAVESTATE_REQUIRE_AUTH", "false")
 
 
+def test_v3_postgres_url_password_escaping():
+    from app.db import normalize_database_url  # noqa: E402
+
+    raw = "postgresql://postgres.abc:my@pass#1!@aws-0-ap-south-1.pooler.supabase.com:6543/postgres"
+    fixed = normalize_database_url(raw)
+    assert "@aws-0-ap-south-1.pooler.supabase.com:6543/postgres" in fixed
+    assert "my%40pass%231%21" in fixed
+    # Idempotent if already percent-encoded
+    assert normalize_database_url(fixed) == fixed
+
+
 def test_v3_ai_integration_examples(tmp_path: Path):
     sys.path.insert(0, str(ROOT / "examples"))
     from openai_workflow import build_openai_pipeline  # noqa: E402

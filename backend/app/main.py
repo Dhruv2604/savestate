@@ -1346,11 +1346,11 @@ def trigger_demo_run(
         for idx, (s_name, dur, cost, tokens, is_llm, s_in) in enumerate(steps_spec):
             idem = f"idem_{s_name}_{run_id}"
             if halted:
-                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, attempt_count, max_retries, idempotency_key, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'pending', ?, 0, 3, ?, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), idem, cost, tokens, 1 if is_llm else 0))
+                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, attempt_count, max_retries, idempotency_key, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'pending', ?, 0, 3, ?, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), idem, cost, tokens, bool(is_llm)))
                 continue
             if mode == "permanent_400" and idx == 1:
                 err_msg = "Invalid OpenAI API Key (HTTP 401 Unauthorized) — halted immediately at attempt 1"
-                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, error_message, error_type, error_trace, is_permanent_error, attempt_count, max_retries, retry_schedule_json, idempotency_key, started_at, finished_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'failed', ?, ?, 'PermanentError · HTTP 401', ?, 1, 1, 3, '[]', ?, ?, ?, 640, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), err_msg, f"PermanentError: {err_msg}", idem, t_iso(cursor_ms), t_iso(cursor_ms + 640), cost, tokens, 1 if is_llm else 0))
+                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, error_message, error_type, error_trace, is_permanent_error, attempt_count, max_retries, retry_schedule_json, idempotency_key, started_at, finished_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'failed', ?, ?, 'PermanentError · HTTP 401', ?, TRUE, 1, 3, '[]', ?, ?, ?, 640, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), err_msg, f"PermanentError: {err_msg}", idem, t_iso(cursor_ms), t_iso(cursor_ms + 640), cost, tokens, bool(is_llm)))
                 cursor_ms += 640
                 wf_status = "failed"
                 halted = True
@@ -1358,7 +1358,7 @@ def trigger_demo_run(
                 continue
             if mode == "timeout_502" and idx == 3:
                 err_msg = "Stripe API Gateway Timeout (502 Bad Gateway) — paused at Step 4. Steps 1–3 checkpointed."
-                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, error_message, error_type, error_trace, is_permanent_error, attempt_count, max_retries, retry_schedule_json, idempotency_key, started_at, finished_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'failed', ?, ?, 'TransientError · HTTP 502', ?, 0, 4, 3, '[5.0, 30.0, 120.0]', ?, ?, ?, ?, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), err_msg, f"TransientError: {err_msg}", idem, t_iso(cursor_ms), t_iso(cursor_ms + dur), dur, cost, tokens, 1 if is_llm else 0))
+                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, error_message, error_type, error_trace, is_permanent_error, attempt_count, max_retries, retry_schedule_json, idempotency_key, started_at, finished_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'failed', ?, ?, 'TransientError · HTTP 502', ?, FALSE, 4, 3, '[5.0, 30.0, 120.0]', ?, ?, ?, ?, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), err_msg, f"TransientError: {err_msg}", idem, t_iso(cursor_ms), t_iso(cursor_ms + dur), dur, cost, tokens, bool(is_llm)))
                 cursor_ms += dur
                 wf_status = "failed"
                 halted = True
@@ -1366,13 +1366,13 @@ def trigger_demo_run(
                 continue
             if mode == "rate_limit_429" and idx == 1:
                 err_msg = "OpenAI 429 Rate Limit — retrying with exponential backoff (next attempt in 30s)"
-                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, error_message, error_type, error_trace, is_permanent_error, attempt_count, max_retries, next_retry_at, retry_schedule_json, idempotency_key, started_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'retrying', ?, ?, 'TransientError · HTTP 429', ?, 0, 2, 3, ?, '[5.0, 30.0]', ?, ?, 910, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), err_msg, "RateLimitError: 429 TPM quota reached.", t_iso(cursor_ms + 30000), idem, t_iso(cursor_ms), cost, tokens, 1 if is_llm else 0))
+                conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, error_message, error_type, error_trace, is_permanent_error, attempt_count, max_retries, next_retry_at, retry_schedule_json, idempotency_key, started_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'retrying', ?, ?, 'TransientError · HTTP 429', ?, FALSE, 2, 3, ?, '[5.0, 30.0]', ?, ?, 910, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), err_msg, "RateLimitError: 429 TPM quota reached.", t_iso(cursor_ms + 30000), idem, t_iso(cursor_ms), cost, tokens, bool(is_llm)))
                 cursor_ms += 910
                 wf_status = "retrying"
                 halted = True
                 continue
             out = _demo_step_output(s_name, payload.customer_email, payload.amount_usd)
-            conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, output_json, attempt_count, max_retries, idempotency_key, started_at, finished_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'succeeded', ?, ?, 1, 3, ?, ?, ?, ?, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), db.json_dumps(out), idem, t_iso(cursor_ms), t_iso(cursor_ms + dur), dur, cost, tokens, 1 if is_llm else 0))
+            conn.execute("INSERT INTO steps (workflow_id, step_index, step_name, status, input_json, output_json, attempt_count, max_retries, idempotency_key, started_at, finished_at, duration_ms, estimated_cost_usd, llm_tokens, is_llm_step) VALUES (?, ?, ?, 'succeeded', ?, ?, 1, 3, ?, ?, ?, ?, ?, ?, ?)", (run_id, idx, s_name, db.json_dumps(s_in), db.json_dumps(out), idem, t_iso(cursor_ms), t_iso(cursor_ms + dur), dur, cost, tokens, bool(is_llm)))
             cursor_ms += dur
 
         conn.execute("UPDATE workflows SET status = ?, finished_at = ?, duration_ms = ? WHERE id = ? AND tenant_id = ?", (wf_status, None if wf_status == "retrying" else t_iso(cursor_ms), cursor_ms, run_id, ctx.tenant_id))
@@ -1414,7 +1414,7 @@ def create_api_key(
     now = db.utc_now_iso()
     with db.connect() as conn:
         conn.execute(
-            "INSERT INTO api_keys (id, tenant_id, project_id, name, key_prefix, key_hash, created_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO api_keys (id, tenant_id, project_id, name, key_prefix, key_hash, created_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)",
             (key_id, target_tenant, payload.project_id, name, prefix, key_hash, now),
         )
     db.record_audit(target_tenant, "api_key.created", resource=key_id, actor_id=ctx.user_id, actor_email=ctx.email, detail={"name": name})
@@ -1437,7 +1437,7 @@ def rotate_api_key(
             raise HTTPException(status_code=404, detail="API key not found")
         conn.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", (key_id,))
         conn.execute(
-            "INSERT INTO api_keys (id, tenant_id, project_id, name, key_prefix, key_hash, created_at, rotated_from_id, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO api_keys (id, tenant_id, project_id, name, key_prefix, key_hash, created_at, rotated_from_id, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, FALSE)",
             (new_id, ctx.tenant_id, old["project_id"], old["name"], prefix, key_hash, now, key_id),
         )
     db.record_audit(ctx.tenant_id, "api_key.rotated", resource=new_id, actor_id=ctx.user_id, actor_email=ctx.email, detail={"replaced": key_id})
@@ -1485,7 +1485,7 @@ def create_webhook(
     wh_id = f"wh_{uuid.uuid4().hex[:8]}"
     now = db.utc_now_iso()
     with db.connect() as conn:
-        conn.execute("INSERT INTO webhooks (id, tenant_id, name, provider, url, events_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)", (wh_id, ctx.tenant_id, payload.name.strip(), payload.provider, payload.url.strip(), db.json_dumps(payload.events), now))
+        conn.execute("INSERT INTO webhooks (id, tenant_id, name, provider, url, events_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, TRUE, ?)", (wh_id, ctx.tenant_id, payload.name.strip(), payload.provider, payload.url.strip(), db.json_dumps(payload.events), now))
     db.record_audit(ctx.tenant_id, "webhook.created", resource=wh_id, actor_id=ctx.user_id, actor_email=ctx.email)
     return {"id": wh_id, "name": payload.name.strip(), "provider": payload.provider, "url": payload.url.strip(), "events": payload.events, "enabled": True, "created_at": now}
 

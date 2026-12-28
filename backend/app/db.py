@@ -9,12 +9,36 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
+from urllib.parse import quote, unquote
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "savestate.db"
 
 
+def normalize_database_url(url: str) -> str:
+    """
+    Safely percent-encode special characters (like an unescaped `@` or `#`)
+    inside the password component of a PostgreSQL connection string by splitting
+    userinfo/host on the LAST `@` and username/password on the FIRST `:`.
+    """
+    cleaned = (url or "").strip()
+    if not cleaned or "://" not in cleaned:
+        return cleaned
+    scheme, rest = cleaned.split("://", 1)
+    if scheme.lower() not in ("postgres", "postgresql"):
+        return cleaned
+    if "@" not in rest:
+        return cleaned
+    userinfo, host_and_path = rest.rsplit("@", 1)
+    if ":" not in userinfo:
+        return cleaned
+    user, password = userinfo.split(":", 1)
+    encoded_user = quote(unquote(user), safe=".")
+    encoded_pw = quote(unquote(password), safe="")
+    return f"{scheme}://{encoded_user}:{encoded_pw}@{host_and_path}"
+
+
 def get_database_url() -> str:
-    return os.environ.get("DATABASE_URL", "").strip()
+    return normalize_database_url(os.environ.get("DATABASE_URL", ""))
 
 
 def is_postgres() -> bool:
@@ -69,6 +93,19 @@ def json_loads(val: Any, fallback: Any = None) -> Any:
         return fallback
 
 
+class _HybridRow(dict):
+    """Dict row that also supports positional indexing (row[0]) like sqlite3.Row."""
+
+    def __init__(self, mapping: dict[str, Any]) -> None:
+        super().__init__(mapping)
+        self._values = tuple(mapping.values())
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
 class _PGCursorWrapper:
     def __init__(self, cursor: Any) -> None:
         self._cur = cursor
@@ -78,22 +115,27 @@ class _PGCursorWrapper:
         return int(self._cur.rowcount or 0)
 
     def fetchone(self) -> Any:
-        return self._cur.fetchone()
+        row = self._cur.fetchone()
+        return _HybridRow(row) if isinstance(row, dict) else row
 
     def fetchall(self) -> list[Any]:
-        return list(self._cur.fetchall())
+        return [_HybridRow(r) if isinstance(r, dict) else r for r in self._cur.fetchall()]
 
 
 class _PGConnectionWrapper:
-    """Thin psycopg v3 wrapper offering SQLite-compatible `?` placeholder translation."""
+    """Thin psycopg v3 wrapper offering SQLite-compatible `?` placeholders and row semantics."""
 
     def __init__(self, raw_conn: Any) -> None:
         self._conn = raw_conn
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> _PGCursorWrapper:
         pg_sql = sql.replace("?", "%s")
+        # Translate SQLite INSERT OR IGNORE safely
         if pg_sql.lstrip().upper().startswith("INSERT OR IGNORE INTO"):
             pg_sql = pg_sql.replace("INSERT OR IGNORE INTO", "INSERT INTO", 1) + " ON CONFLICT DO NOTHING"
+        # Translate common SQLite boolean literal comparisons/assignments for Postgres BOOLEAN columns
+        for col in ("revoked", "enabled", "is_permanent_error", "is_llm_step", "delivered"):
+            pg_sql = pg_sql.replace(f"{col} = 1", f"{col} = TRUE").replace(f"{col} = 0", f"{col} = FALSE")
         cur = self._conn.cursor()
         cur.execute(pg_sql, params or None)
         return _PGCursorWrapper(cur)

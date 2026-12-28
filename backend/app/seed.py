@@ -24,24 +24,24 @@ def seed_if_empty() -> None:
         conn.execute(
             """
             INSERT OR IGNORE INTO api_keys (id, name, key_prefix, key_hash, created_at, last_used_at, revoked)
-            VALUES (?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            ("key_demo_prod", "billing-worker-prod", prefix, key_hash, _iso_ago(620), _iso_ago(4)),
+            ("key_demo_prod", "billing-worker-prod", prefix, key_hash, _iso_ago(620), _iso_ago(4), False),
         )
         _, p2, h2 = db.generate_api_key()
         conn.execute(
             """
             INSERT OR IGNORE INTO api_keys (id, name, key_prefix, key_hash, created_at, last_used_at, revoked)
-            VALUES (?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            ("key_demo_stage", "ai-agents-staging", p2, h2, _iso_ago(1440), _iso_ago(38)),
+            ("key_demo_stage", "ai-agents-staging", p2, h2, _iso_ago(1440), _iso_ago(38), False),
         )
 
         # Seed demo Slack & Discord webhook integrations
         conn.execute(
             """
             INSERT OR IGNORE INTO webhooks (id, name, provider, url, events_json, enabled, created_at)
-            VALUES (?, ?, ?, ?, ?, 1, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 "wh_slack_ops",
@@ -49,13 +49,14 @@ def seed_if_empty() -> None:
                 "slack",
                 "https://hooks.slack.com/services/DEMO/B000SAVESTATE/0000",
                 db.json_dumps(["workflow.failed", "step.permanent_error"]),
+                True,
                 _iso_ago(500),
             ),
         )
         conn.execute(
             """
             INSERT OR IGNORE INTO webhooks (id, name, provider, url, events_json, enabled, created_at)
-            VALUES (?, ?, ?, ?, ?, 1, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 "wh_discord_eng",
@@ -63,6 +64,7 @@ def seed_if_empty() -> None:
                 "discord",
                 "https://discord.com/api/webhooks/DEMO/savestate-alerts",
                 db.json_dumps(["workflow.failed"]),
+                True,
                 _iso_ago(480),
             ),
         )
@@ -160,7 +162,7 @@ def seed_if_empty() -> None:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 ("run_inv_8842", s[0], s[1], s[2], db.json_dumps(s[3]), db.json_dumps(s[4]) if s[4] is not None else None,
-                 s[5], s[6], s[7], s[8], s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], s[19], s[20]),
+                 s[5], s[6], s[7], bool(s[8]), s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], bool(s[19]), s[20]),
             )
 
         # ── Run 2: COMPLETED AFTER REPLAY — saved 3 LLM calls / $0.14! ────────────────────
@@ -243,7 +245,7 @@ def seed_if_empty() -> None:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 ("run_lead_7731", s[0], s[1], s[2], db.json_dumps(s[3]), db.json_dumps(s[4]) if s[4] is not None else None,
-                 s[5], s[6], s[7], s[8], s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], s[19], s[20]),
+                 s[5], s[6], s[7], bool(s[8]), s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], bool(s[19]), s[20]),
             )
 
         # ── Run 3: RETRYING (429 Rate Limit waiting on 30s backoff) ───────────────────────
@@ -322,7 +324,7 @@ def seed_if_empty() -> None:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 ("run_rag_6419", s[0], s[1], s[2], db.json_dumps(s[3]), db.json_dumps(s[4]) if s[4] is not None else None,
-                 s[5], s[6], s[7], s[8], s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], s[19], s[20]),
+                 s[5], s[6], s[7], bool(s[8]), s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], bool(s[19]), s[20]),
             )
 
         # ── Run 4: FAILED immediately on PERMANENT 400 error (zero wasted retries) ────────
@@ -390,7 +392,7 @@ def seed_if_empty() -> None:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 ("run_inv_5512", s[0], s[1], s[2], db.json_dumps(s[3]) if s[3] else None, db.json_dumps(s[4]) if s[4] else None,
-                 s[5], s[6], s[7], s[8], s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], s[19], s[20]),
+                 s[5], s[6], s[7], bool(s[8]), s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], bool(s[19]), s[20]),
             )
 
         # ── Run 5: COMPLETED cleanly ──────────────────────────────────────────────────────
@@ -438,7 +440,7 @@ def seed_if_empty() -> None:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 ("run_tri_4098", s[0], s[1], s[2], db.json_dumps(s[3]), db.json_dumps(s[4]),
-                 s[5], s[6], s[7], s[8], s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], s[19], s[20]),
+                 s[5], s[6], s[7], bool(s[8]), s[9], s[10], s[11], db.json_dumps(s[12]), s[13], s[14], s[15], s[16], s[17], s[18], bool(s[19]), s[20]),
             )
 
         # Seed alert delivery logs for the two failed workflows
@@ -449,7 +451,7 @@ def seed_if_empty() -> None:
             """,
             (
                 "alt_seed_1", "wh_slack_ops", "run_inv_8842", "charge_stripe_card", "workflow.failed",
-                200, 1, db.json_dumps({"text": "[SAVESTATE] RETRIES EXHAUSTED: ai_invoice_pipeline (run_inv_8842) — step charge_stripe_card failed (502)"}),
+                200, True, db.json_dumps({"text": "[SAVESTATE] RETRIES EXHAUSTED: ai_invoice_pipeline (run_inv_8842) — step charge_stripe_card failed (502)"}),
                 "Simulated slack delivery recorded (ok)", _iso_ago(3.15),
             ),
         )
@@ -460,7 +462,7 @@ def seed_if_empty() -> None:
             """,
             (
                 "alt_seed_2", "wh_discord_eng", "run_inv_5512", "call_llm_summary", "step.permanent_error",
-                200, 1, db.json_dumps({"title": "[SAVESTATE] PERMANENT ERROR — HALTED: ai_invoice_pipeline (run_inv_5512)"}),
+                200, True, db.json_dumps({"title": "[SAVESTATE] PERMANENT ERROR — HALTED: ai_invoice_pipeline (run_inv_5512)"}),
                 "Simulated discord delivery recorded (ok)", _iso_ago(46.85),
             ),
         )
