@@ -72,6 +72,7 @@ _default_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:4173",
     "https://savestatee.vercel.app",
+    "https://dhruv-dhruv2604s-projects.vercel.app",
 ]
 _env_origins = [o.strip() for o in os.environ.get("SAVESTATE_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
